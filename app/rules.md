@@ -315,5 +315,10 @@ For any implementation response, Jarvis must deliver:
 - **Intercept target:** Any of the player’s valid neighbor tiles (up/down/left/right) that are not walls.
 - **Trap improvement:** A measurable reduction in player escape options or forced funneling *without* increasing shortest-path distance unless difficulty explicitly allows it.
 
+
+
+## Owner decision — 2026-11-28
+
+Roblox development is suspended indefinitely; preserve existing Luau source, tests and historical evidence. Roblox qualification is not a gate for web/Windows releases. Active product: canonical JavaScript browser (desktop/mobile) and Electron Windows. Commercial objective: maximize sustainable net revenue; specific monetization, storefront commitments, spending and publication require separate approval. Owner approved Standard baseline / Hard tactical-v2 / Hardcore tactical-v4 for production integration; implementation and exact-revision qualification remain pending. No main merge or deployment authorized.
 ---
 End of rules.md
