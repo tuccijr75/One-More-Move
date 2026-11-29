@@ -58,9 +58,13 @@ const OMMCore = (() => {
   const { resolveEnemyDestinations } = ai;
 
   function planEnemyMovesForState(gameState, cfg = getEffectiveConfig(gameState.difficulty, gameState.stage, gameState.tuning || DEFAULT_TUNING)) {
-    // Experimental selection is Node-only and explicit. Browser gameplay remains the locked baseline.
-    if (["tactical-v2","tactical-v3","tactical-v4"].includes(headlessRuntime?.enemyPolicy)) {
-      return ai.planTacticalMovesForState(gameState, cfg, tuning, headlessRuntime.enemyPolicy);
+    // Browser and Electron share the owner-approved production mapping.
+    // Node retains the explicit laboratory policy and frozen baseline default.
+    const policy = headlessRuntime?.enemyPolicy ?? (hasDOM
+      ? (gameState.difficulty === "hard" ? "tactical-v2" : gameState.difficulty === "hardcore" ? "tactical-v4" : "baseline")
+      : "baseline");
+    if (policy !== "baseline") {
+      return ai.planTacticalMovesForState(gameState, cfg, tuning, policy);
     }
     return ai.planEnemyMovesForState(gameState, cfg, tuning);
   }

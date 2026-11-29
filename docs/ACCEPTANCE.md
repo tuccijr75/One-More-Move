@@ -38,3 +38,8 @@ Review evidence and unresolved discrepancies. Approve or reject exact policy map
 ## Owner decision — 2026-11-28
 
 Roblox development is suspended indefinitely; preserve existing Luau source, tests and historical evidence. Roblox qualification is not a gate for web/Windows releases. Active product: canonical JavaScript browser (desktop/mobile) and Electron Windows. Commercial objective: maximize sustainable net revenue; specific monetization, storefront commitments, spending and publication require separate approval. Owner approved Standard baseline / Hard tactical-v2 / Hardcore tactical-v4 for production integration; implementation and exact-revision qualification remain pending. No main merge or deployment authorized.
+
+
+## Production integration candidate — 2026-11-29
+
+PR #12 merged into main at `6d534524564fa8705dfba157a59fb6b7f081f6dd`. Replacement development branch: `feat/omm-2-production`. Owner supplied local console results on the new worktree: all ten suites, syntax, 17-file web build/check and Neocities dry run passed; frozen refactor comparison passed (150 matched rows per engine, 300 simulations). No deployment. These are owner-reported pre-integration results, not independent execution of this candidate. This change routes browser/Electron gameplay by active difficulty (Standard baseline, Hard v2, Hardcore v4), leaves Node headless default and explicit policies unchanged, and adds real browser-turn routing regressions. Qualification of this revision remains pending; previous Roblox receipts are historical and no longer release blockers. Earlier unverified archive hashes and hosted-byte assertions are not relied upon for this qualification. No score reset, portal/wall rule change or publication authorized.

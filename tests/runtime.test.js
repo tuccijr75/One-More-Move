@@ -98,7 +98,7 @@ function createBrowser() {
   vm.runInContext(fs.readFileSync(require.resolve("../app/storage.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(require.resolve("../app/presentation.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(require.resolve("../app/game.js"), "utf8"), sandbox);
-  return { window: windowObject };
+  return { window: windowObject, sandbox };
 }
 
 function wait(ms) {
@@ -273,6 +273,40 @@ function wait(ms) {
     assert.equal(api.__ommGetState(), next);
     assert.equal(next.turns, 0);
     assert.equal(next.inputLocked, false);
+  }
+
+  // Production browser routing must match the independent explicit planner,
+  // including v4 diagnostics even when a particular move matches v2.
+  for (const [difficulty, policy] of [["standard", "baseline"], ["hard", "tactical-v2"], ["hardcore", "tactical-v4"]]) {
+    assert.equal(api.__ommCommand("difficulty", difficulty), true);
+    api.__ommCommand("new");
+    const state = api.__ommGetState();
+    state.walls.clear();
+    state.player = { x: 5, y: 5 };
+    state.enemies = [
+      { id: 0, x: 2, y: 4, phase: 0, stunned: 0, intent: null, intentLock: 0 },
+      { id: 1, x: 3, y: 6, phase: 0, stunned: 0, intent: null, intentLock: 0 }
+    ];
+    browser.sandbox.expectedPolicy = policy;
+    assert.equal(api.__ommMove(1, 0), true);
+    const expected = vm.runInContext(`(() => {
+      const s = window.__ommGetState();
+      const cfg = OMMConfig.getEffectiveConfig(s.difficulty, s.stage, s.tuning);
+      const actual = OMMCore.planEnemyMovesForState(s, cfg);
+      const reference = expectedPolicy === "baseline"
+        ? OMMAi.planEnemyMovesForState(s, cfg, s.tuning)
+        : OMMAi.planTacticalMovesForState(s, cfg, s.tuning, expectedPolicy);
+      return { actual: JSON.stringify(actual), reference: JSON.stringify(reference),
+        moves: JSON.stringify(reference.resolvedMoves),
+        intent: [...actual.intentTiles].sort().join(";"),
+        referenceIntent: [...reference.intentTiles].sort().join(";") };
+    })()`, browser.sandbox);
+    assert.equal(expected.actual, expected.reference, difficulty + " production planner");
+    assert.equal(expected.intent, expected.referenceIntent, difficulty + " intent tiles");
+    await wait(320);
+    assert.equal(state.turns, 1, difficulty + " completed turn");
+    assert.equal(state.inputLocked, false, difficulty + " input released");
+    assert.equal(JSON.stringify(state.enemies), expected.moves, difficulty + " applied planner output");
   }
 
   console.log("One More Move asynchronous runtime tests passed.");

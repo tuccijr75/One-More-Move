@@ -6,6 +6,7 @@ on:
       - main
       - fix/core-stability
       - feat/omm-2-web-first
+      - feat/omm-2-production
   pull_request:
 
 permissions:
