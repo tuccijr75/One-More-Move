@@ -11,16 +11,35 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
+          node-version: 24.14.1
+      - name: Verify npm version
+        shell: pwsh
+        run: |
+          if ((npm --version) -ne '11.11.0') { throw 'Unexpected npm version; verify toolchain before building' }
+      - name: Install locked dependencies
+        run: npm ci --no-fund
+      - name: Audit dependency severity
+        run: npm audit --audit-level=high
+      - name: Verify frozen gameplay baseline
+        run: npm run refactor:check
       - name: Validate and package Windows
         run: npm run build -- --win nsis
+      - name: Record installer hashes
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem dist/desktop -Filter *.exe -File)
+          if ($files.Count -eq 0) { throw 'No installer generated' }
+          $files | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([IO.Path]::GetFileName($_.Path))" } | Set-Content dist/desktop/SHA256SUMS.txt
       - name: Upload candidate installer
         uses: actions/upload-artifact@v4
         with:
           name: one-more-move-windows
-          path: dist/desktop/*.exe
+          path: |
+            dist/desktop/*.exe
+            dist/desktop/SHA256SUMS.txt
           if-no-files-found: error
