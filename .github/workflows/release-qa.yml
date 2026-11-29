@@ -71,6 +71,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'QA install failed' }
           npm ci --no-fund
           if ($LASTEXITCODE -ne 0) { throw 'Root install failed' }
+          New-Item -ItemType Directory -Force dist/release-isolation | Out-Null
+          npm audit --json | Set-Content -Encoding utf8 dist/release-isolation/npm-audit.json
+          $auditExit = $LASTEXITCODE
+          if ($auditExit -notin @(0,1)) { throw 'Audit execution failed' }
+          node scripts/check-release-audit.js dist/release-isolation/npm-audit.json
+          if ($LASTEXITCODE -ne 0) { throw 'Unapproved audit finding' }
           npm run build -- --win nsis
           if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
       - name: Inspect packaged ASAR and unpacked file names
@@ -86,6 +92,9 @@ jobs:
           New-Item -ItemType Directory -Force dist/release-isolation | Out-Null
           $entries | Set-Content dist/release-isolation/asar-files.txt
           Get-FileHash -Algorithm SHA256 $asar | ConvertTo-Json | Set-Content dist/release-isolation/asar-hash.json
+          $installers = @(Get-ChildItem dist/desktop -Filter *.exe -File)
+          if ($installers.Count -ne 1 -or $installers[0].Name -ne 'One More Move Setup 2.0.0.exe') { throw 'Unexpected installer identity' }
+          $installers | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([IO.Path]::GetFileName($_.Path))" } | Set-Content dist/desktop/SHA256SUMS.txt
           git diff --exit-code HEAD -- package.json package-lock.json app main.js
           if ($LASTEXITCODE -ne 0) { throw 'Production source changed' }
       - uses: actions/upload-artifact@v4
@@ -94,3 +103,10 @@ jobs:
           name: release-windows-isolation
           path: dist/release-isolation/
           if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: one-more-move-windows-2.0.0
+          path: |
+            dist/desktop/*.exe
+            dist/desktop/SHA256SUMS.txt
+          if-no-files-found: error

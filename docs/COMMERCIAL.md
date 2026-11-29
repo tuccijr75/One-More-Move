@@ -38,3 +38,7 @@ First complete release qualification; then separately authorize itch.io free-bro
 
 ## State and next action
 OMM-COM-001 strategic decisions approved; research/planning in progress. No account, spend, runtime or publication actions. Remaining contract terms and comparable prices unverified; validate before channel-specific commitment. Continue release preparation with rules section 8.1 manual matrix, actual mobile latency/device metadata, exact web bytes, distribution/signing review and OMM-SEC-EX-001 review by 2026-12-06. Preserve existing evidence IDs and exact-revision receipts; no fresh runtime tests claimed for this documentation-only record.
+
+
+## OMM-REL-001 distribution disposition — 2026-11-29
+DIST-01 under review: itch.io-first free browser/premium Windows release and deferral of Microsoft Store/CrazyGames are not newly approved. COM-DEC-001–006 remain approved as strategy. Owner directs immediate channel-neutral release preparation; no publishing, spending, account creation, listing, SDK, binding pricing or main merge. SEC-01 approves only the existing six moderate build-tool findings for initial release under trusted locked inputs; QA-01/02 approve equivalent automation and defer numerical physical-device latency. Review exact audit now rather than waiting for historical review date.

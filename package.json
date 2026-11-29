@@ -1,6 +1,6 @@
 {
   "name": "one-more-move",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "description": "A tactical survival puzzle game where every move matters.",
   "author": "Michael Robertucci",
   "main": "main.js",

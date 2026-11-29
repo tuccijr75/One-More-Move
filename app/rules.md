@@ -1,5 +1,5 @@
 # rules.md — One More Move (Professional-Grade Upgrade Ruleset)
-Version: 1.0  
+Version: 2.0  
 Owner: Michael  
 Assistant Role: Jarvis (game designer + architect + auditor + implementer; human-in-the-loop)
 
@@ -39,9 +39,8 @@ When I propose edits, I must:
 - **First portal appears after 15 turns** (exact requirement).
 - After that, portal timing is stage-scaled (defined later), but must remain fair and predictable.
 
-### 1.2 Walls persist with stage thresholds
-- Walls **persist across stages**, but at certain **stage thresholds** a wall policy adjustment occurs (e.g., add/remove/refresh/rebalance).
-- Default: walls persist unchanged until thresholds are designed and approved.
+### 1.2 Walls regenerate at stage transitions
+- Walls are regenerated on every stage advance per §6.4. Wall count persists and increases at existing configured thresholds; the existing bounded generation fallback is retained.
 
 ### 1.3 Extra life cadence
 - Extra life logic is **non-cumulative** (max 1 stored).
@@ -197,6 +196,7 @@ Profiles:
 
 ### 6.3 Stage advance rules
 When player reaches portal:
+- Portal entry advances the stage immediately without incrementing completed turns or resolving an enemy turn (legacy zero-turn accounting).
 - stage++
 - portal deactivates
 - nextPortalAtTurn recomputed
@@ -229,7 +229,8 @@ When DEBUG is on:
 
 ## 8) Testing Rules (Manual + Lightweight Automated)
 
-### 8.1 Required manual test matrix (per release)
+### 8.1 Required qualification matrix (per release)
+Equivalent automated behavioral evidence may substitute for repetitive manual fixtures when exact-revision coverage is verified. Human subjective difficulty/fairness and functional acceptance remain owner-reported and must not be fabricated. For initial 2.0.0 release only, formal numerical physical-device latency certification is deferred until after release; existing functional mobile acceptance is retained.
 1) Portal spawns reachable 50 times (different seeds).
 2) Enemy kill priority works (adjacent kill always taken).
 3) Chase uses shortest-path around walls (construct corridor test).
@@ -298,11 +299,11 @@ For any implementation response, Jarvis must deliver:
 ### Phase 4 — Stages + Portal progression
 - Portal spawn at turn 15, reachable only
 - Stage scaling curve
-- Walls persist; thresholds to be defined
+- Walls regenerate at each stage transition; existing wall-count thresholds and bounded fallback retained
 - Extra life at stage 15, every 15 thereafter (non-cumulative)
 
 ### Phase 5 — Test and polish
-- Full manual matrix
+- Full qualification matrix under §8.1
 - UI stage indicator
 - Remove dead code, ensure cohesion, confirm no bloat
 
@@ -321,4 +322,8 @@ For any implementation response, Jarvis must deliver:
 
 Roblox development is suspended indefinitely; preserve existing Luau source, tests and historical evidence. Roblox qualification is not a gate for web/Windows releases. Active product: canonical JavaScript browser (desktop/mobile) and Electron Windows. Commercial objective: maximize sustainable net revenue; specific monetization, storefront commitments, spending and publication require separate approval. Owner approved Standard baseline / Hard tactical-v2 / Hardcore tactical-v4 for production integration; implementation and exact-revision qualification remain pending. No main merge or deployment authorized.
 ---
+## Owner release decisions — 2026-11-29
+
+OMM-REL-001: QA-01 and QA-02 approve equivalent automated behavioral evidence and initial-release numerical mobile latency deferral; RULE-01 and RULE-02 confirm stage wall regeneration and legacy zero-turn portal entry; VER-01 approves product version 2.0.0. SEC-01 is recorded in docs/ACCEPTANCE.md. DIST-01 remains under review. No publication, spending or main merge authorized.
+
 End of rules.md
