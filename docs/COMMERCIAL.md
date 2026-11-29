@@ -42,3 +42,8 @@ OMM-COM-001 strategic decisions approved; research/planning in progress. No acco
 
 ## OMM-REL-001 distribution disposition — 2026-11-29
 DIST-01 under review: itch.io-first free browser/premium Windows release and deferral of Microsoft Store/CrazyGames are not newly approved. COM-DEC-001–006 remain approved as strategy. Owner directs immediate channel-neutral release preparation; no publishing, spending, account creation, listing, SDK, binding pricing or main merge. SEC-01 approves only the existing six moderate build-tool findings for initial release under trusted locked inputs; QA-01/02 approve equivalent automation and defer numerical physical-device latency. Review exact audit now rather than waiting for historical review date.
+
+
+## Existing storefronts — owner disclosure 2026-11-29
+
+Existing old-build pages: https://tuccijr75.itch.io/one-more-move and https://gamejolt.com/games/one-more-move/1046341. Itch public listing verified (released HTML5, January 26 2026; existing community/devlog). Game Jolt page reached but settings not readable; confirm dashboard before execution. Recommend update in place rather than duplicate pages. Itch HTML5 ZIP root index.html, additional downloadable builds permitted; preserve prior buyer rights, download stats and rollback copies. Official https://itch.io/docs/creators/html5 and https://itch.io/docs/itch/integrating/updates.html. Existing listing does not authorize publication or price changes. DIST-01 remains open; propose free browser update on both channels, Windows premium only after pricing/entitlement and unsigned-installer disposition; keep Microsoft Store and CrazyGames as separate later channel decisions. No deletion, upload, communication, account or spending action.
