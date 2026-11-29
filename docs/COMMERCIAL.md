@@ -1,0 +1,40 @@
+# OMM-COM-001 — Commercial strategy and approval record
+
+Date: 2026-11-29. Authority: explicit owner approval in project conversation, 2026-11-29; OMM-PACK-1.1 DEC-13; SRC-01 app/rules.md, SRC-02 docs/OMM-2-MIGRATION.md, SRC-03 PLATFORM_LAYOUT.md, SRC-06 docs/ACCEPTANCE.md. Source parent: f812ea80147d569ab99ce70a5497e729e3ef2d98. Main at verification: 6d534524564fa8705dfba157a59fb6b7f081f6dd.
+
+## Approved strategic decisions
+- COM-DEC-001: Adopt a diversified free-browser and paid-Windows commercial strategy.
+- COM-DEC-002: Use $4.99 USD as the initial premium price hypothesis.
+- COM-DEC-003: Prioritize itch.io, CrazyGames and Microsoft Store in the proposed launch sequence.
+- COM-DEC-004: Defer Steam spending until premium demand is better established.
+- COM-DEC-005: Reject pay-to-win mechanics and subscription monetization for the initial commercial release.
+- COM-DEC-006: Preserve nonexclusive browser distribution unless an exclusive agreement demonstrates superior economics.
+
+Approval is strategic only. No spending, accounts, monetization implementation, deployment, publication or main merge authorized. No binding retail price, agreement, external communication or Phase 6 scope approved. Preserve deterministic canonical JS, existing AI mapping and security boundaries; Roblox remains suspended.
+
+## Primary-source research (retrieved 2026-11-29)
+- https://itch.io/docs/creators/html5 — embedded HTML5 payments are donations.
+- https://itch.io/docs/creators/payments — configurable revenue share (default 10%); typical processing 2.9% + $0.30; collected-payment option makes itch.io merchant of record and responsible for VAT remittance; $3 one-time tax identity fee, $5 minimum payout, 7-day transaction hold and possible payout fees. Collected-payment mode is a proposal, not an approved account setting.
+- https://docs.crazygames.com/ and https://docs.crazygames.com/resources/basic-launch-metrics/ — Basic Launch unmonetized, Full Launch conditional on performance and SDK integration. Exact contractual share unknown.
+- https://learn.microsoft.com/en-us/windows/apps/publish/faq/get-started-with-the-microsoft-store — 12% game commerce fee.
+- https://learn.microsoft.com/windows/apps/package-and-deploy/code-signing-options — Microsoft signs certified Store MSIX packages without developer certificate purchase. Existing NSIS acceptance does not certify MSIX. No signing work authorized.
+- https://partner.steamgames.com/doc/gettingstarted/appfee — $100 fee recoupable at $1,000 adjusted gross revenue; binding revenue share not verified; 30% fee is a model assumption only.
+- https://developers.poki.com/guide/revenue-deal-types — exclusive revenue sharing and potential flat licensing; no agreement approved.
+- Game Jolt economics unresolved; deferred. Comparable-game pricing evidence insufficient to establish willingness to pay.
+
+## Corrected scenario model
+USD, before refunds, tax, regional pricing, payout fees, cash expenses and labor. Not forecasts. At $4.99 Microsoft = 4.99*0.88 = 4.3912; itch.io = 4.99*0.871-0.30 = 4.04629; Steam assumed = 4.99*0.70 = 3.493; $5 donation = 5*0.871-0.30 = 4.055. Browser effective developer RPM is hypothetical after share: $3 per 1,000 monetized game sessions (not a publisher quote). Basic Launch revenue = zero. Decimal arithmetic independently executed for the original model.
+
+| Monthly sessions | Microsoft copies | Steam copies | $5 donations | Monthly proceeds | Annualized proceeds |
+|---:|---:|---:|---:|---:|---:|
+| 10000 | 20 | 30 | 10 | 263.164 | 3157.968 |
+| 250000 | 150 | 350 | 50 | 2833.98 | 34007.76 |
+| 1000000 | 500 | 1500 | 200 | 11246.10 | 134953.20 |
+
+Steam-inclusive scenarios illustrate future expansion, not launch forecasts. Prior annualization values superseded by these corrected calculations. Economic profit = developer proceeds minus cash costs and owner hours times opportunity-cost rate. Actual demand, rates and support costs unknown.
+
+## Approved priority / proposed execution gates
+First complete release qualification; then separately authorize itch.io free-browser validation; CrazyGames Basic Launch; Microsoft Store premium MSIX qualification; conditional CrazyGames Full Launch SDK review; Steam expansion only after demand and spend approval. Specific launch dates, metrics, donations, SDK, listing, price, packaging, agreements and destination remain gated. No new backend or gameplay changes. Nonexclusive by default; compare any exclusivity offer against risk-adjusted displaced web revenue and costs.
+
+## State and next action
+OMM-COM-001 strategic decisions approved; research/planning in progress. No account, spend, runtime or publication actions. Remaining contract terms and comparable prices unverified; validate before channel-specific commitment. Continue release preparation with rules section 8.1 manual matrix, actual mobile latency/device metadata, exact web bytes, distribution/signing review and OMM-SEC-EX-001 review by 2026-12-06. Preserve existing evidence IDs and exact-revision receipts; no fresh runtime tests claimed for this documentation-only record.
