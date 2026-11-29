@@ -1,0 +1,9 @@
+# OMM-QA-002 — isolated browser automation
+
+Owner approved Playwright only outside production on 2026-11-29. This separate private npm package pins playwright-core 1.65.1; lock entry reconstructed from docker/docs commit f6ab951fc90fb6b695d6e55331d9d6ac64caae72 package-lock.json, checked against published search evidence. CI npm ci must verify actual registry integrity; no local registry access at authoring time.
+
+From repository root: npm run build:web; npm ci --prefix tests/release/automation; then from tests/release/automation run npx --no-install playwright-core install chromium webkit and npm test. GitHub Actions installs OS dependencies on Ubuntu and executes the browser suite. Root manifest and lock are untouched. Browser binaries are installed in QA runner cache, not production. Windows isolation job installs QA package alongside root, packages NSIS, checks app.asar and unpacked filenames; no publication.
+
+Outputs dist/release-qa: report.json, screenshots, traces, harness JSON raw samples. Automated receipts never populate manual observations. Forced fixtures are not survived games. Local loopback parity is not live served-byte parity. Emulated viewport and CI timing are not physical mobile evidence. Actual runtime revival, restart and portal accounting use existing exposed test hooks with constructed states in disposable browser contexts. Real human fairness, remaining Focus/input behavior, physical-device timing, and signed distribution remain open. No numerical latency gate approved. No new production runtime, account, secret, deployment or monetization.
+
+CI success requires all assertions and separate Windows isolation job to pass. Dependency audit moderate threshold for this new QA package; existing root exception is not extended to QA. Check exact run/job/step conclusions before acceptance. Do not treat artifact upload alone as pass.

@@ -1,0 +1,11 @@
+{
+  "name": "omm-release-qa",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node release.spec.js"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

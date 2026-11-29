@@ -1,0 +1,96 @@
+name: Isolated release browser QA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/omm-2-production]
+    paths:
+      - 'tests/release/**'
+      - 'app/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'main.js'
+      - 'scripts/build-web.js'
+      - '.github/workflows/release-qa.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.1
+      - name: Verify isolated manifests and production regressions
+        run: |
+          test "$(npm --version)" = 11.11.0
+          npm run check
+          npm run refactor:check
+          node tests/release/harness.test.js
+      - name: Install isolated locked QA dependency
+        working-directory: tests/release/automation
+        run: |
+          npm ci --ignore-scripts --no-fund
+          npm audit --audit-level=moderate
+          npx --no-install playwright-core install --with-deps chromium webkit
+      - name: Execute browser qualification
+        working-directory: tests/release/automation
+        run: npm test
+      - name: Verify production manifests remain unchanged
+        if: always()
+        run: git diff --exit-code HEAD -- package.json package-lock.json app main.js
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-browser-evidence
+          path: dist/release-qa/
+          if-no-files-found: warn
+  windows-isolation:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.14.1
+      - name: Build isolated production package with QA dependency present
+        shell: pwsh
+        run: |
+          if ((npm --version) -ne '11.11.0') { throw 'Unexpected npm version' }
+          npm ci --prefix tests/release/automation --ignore-scripts --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'QA install failed' }
+          npm ci --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'Root install failed' }
+          npm run build -- --win nsis
+          if ($LASTEXITCODE -ne 0) { throw 'Windows build failed' }
+      - name: Inspect packaged ASAR and unpacked file names
+        shell: pwsh
+        run: |
+          $asar = 'dist/desktop/win-unpacked/resources/app.asar'
+          if (!(Test-Path $asar)) { throw 'Missing app.asar' }
+          $entries = @(node node_modules/@electron/asar/bin/asar.js list $asar)
+          if ($LASTEXITCODE -ne 0 -or $entries.Count -eq 0) { throw 'ASAR inspection failed' }
+          $physical = @(Get-ChildItem dist/desktop/win-unpacked -Recurse -File | ForEach-Object FullName)
+          $forbidden = 'playwright|[\\/]tests[\\/]release|[\\/]ms-playwright[\\/]'
+          if (($entries + $physical) -match $forbidden) { throw 'QA files leaked into production' }
+          New-Item -ItemType Directory -Force dist/release-isolation | Out-Null
+          $entries | Set-Content dist/release-isolation/asar-files.txt
+          Get-FileHash -Algorithm SHA256 $asar | ConvertTo-Json | Set-Content dist/release-isolation/asar-hash.json
+          git diff --exit-code HEAD -- package.json package-lock.json app main.js
+          if ($LASTEXITCODE -ne 0) { throw 'Production source changed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-windows-isolation
+          path: dist/release-isolation/
+          if-no-files-found: warn
