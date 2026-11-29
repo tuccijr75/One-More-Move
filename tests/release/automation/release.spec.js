@@ -19,10 +19,13 @@ const hashPaths = ["package.json","package-lock.json","tests/release/index.html"
 for (const name of hashPaths) report.sourceHashes[name]=hash(fs.readFileSync(path.join(root,name)));
 const flush = () => fs.writeFileSync(path.join(out,"report.json"),JSON.stringify(report,null,2)+"\n");
 const allowed = new Set(["tests/release/index.html","tests/release/style.css","tests/release/scenarios.js","tests/release/harness.js","dist/web/build-manifest.json",...Object.keys(manifest.files).flatMap(n=>["app/"+n,"dist/web/"+n])]);
+const urlPath = name => "/" + name.split("/").map(encodeURIComponent).join("/");
+// Match exact encoded allowlisted paths; never decode arbitrary input into a filesystem path.
+const routes = new Map([...allowed].map(name => [urlPath(name), name]));
 const mime = {".html":"text/html", ".js":"text/javascript", ".css":"text/css", ".json":"application/json", ".png":"image/png", ".svg":"image/svg+xml", ".wav":"audio/wav", ".mp3":"audio/mpeg", ".ico":"image/x-icon"};
 const server=http.createServer((req,res)=>{
-  const name=new URL(req.url,"http://localhost").pathname.slice(1);
-  if(req.method!=="GET"||!allowed.has(name)){res.writeHead(404);return res.end();}
+  const name=routes.get(new URL(req.url,"http://localhost").pathname);
+  if(req.method!=="GET"||!name){res.writeHead(404);return res.end();}
   const bytes=fs.readFileSync(path.join(root,name));res.writeHead(200,{"Content-Type":mime[path.extname(name)]||"application/octet-stream","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"});res.end(bytes);
 });
 const sleepListen=()=>new Promise((resolve,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",resolve);});
@@ -112,9 +115,13 @@ async function suite(engine,label,options,origin){
   await sleepListen();const origin="http://127.0.0.1:"+server.address().port;
   try{
     for(const [name,digest] of Object.entries(manifest.files)){
-      const response=await fetch(origin+"/dist/web/"+name);assert.equal(response.status,200);assert.equal(hash(Buffer.from(await response.arrayBuffer())),digest);
+      const response=await fetch(origin+urlPath("dist/web/"+name));assert.equal(response.status,200,"HTTP status: "+name);assert.equal(hash(Buffer.from(await response.arrayBuffer())),digest,"SHA-256: "+name);
     }
+    const manifestResponse=await fetch(origin+urlPath("dist/web/build-manifest.json"));
+    assert.equal(manifestResponse.status,200);
+    assert.deepEqual(Buffer.from(await manifestResponse.arrayBuffer()),fs.readFileSync(path.join(root,"dist/web/build-manifest.json")));
     assert.equal(Object.keys(manifest.files).length+1,17);
+    assert.equal((await fetch(origin+"/dist/web/assets/%2Fcover%20photo.png")).status,404);
     assert.equal((await fetch(origin+"/tests/release/automation/package.json")).status,404);
     report.localWebParity={status:"pass",files:17,scope:"loopback only; not Neocities"};
     await suite(chromium,"chromium-desktop",{viewport:{width:1280,height:900}},origin);
