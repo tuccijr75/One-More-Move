@@ -115,6 +115,8 @@ No per-difficulty settings keys.
 - Difficulty identity is preserved via immutable BASE_DIFFICULTY_CONFIG.
 - Global tuning modifies difficulty behavior proportionally, not structurally.
 
+**Custom run classification — owner decision 2026-12-01 (OMM-CUSTOM-001).** A run with any validated gameplay tuning value different from `DEFAULT_TUNING` displays `CUSTOM` in the gameboard difficulty HUD and is unranked. The selected Standard/Hard/Hardcore profile remains the internal AI identity. Custom runs may use any seed mode, but must neither read nor update official difficulty best scores. Show no official best for a custom run and label its game-over result custom/unranked. Settings changes apply to a subsequent fresh run only; the completed run retains its actual classification. Restoring all default values restores normal difficulty eligibility for a new run. Saving unchanged values does not create a custom run. Preserve existing scores; historical local scores have no tuning provenance and are not retrospectively certified. This is local integrity against ordinary settings changes, not tamper-proof competitive verification.
+
 ### 3.3 State ownership
 - All transient gameplay state lives in `state`.
 - No hidden global mutation of difficulty config objects.

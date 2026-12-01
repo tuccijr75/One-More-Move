@@ -26,7 +26,8 @@ function createElement(id) {
     textContent: "",
     innerHTML: "",
     classList: createClassList(["hidden"]),
-    addEventListener() {},
+    listeners: {},
+    addEventListener(type, listener) { this.listeners[type] = listener; },
     setAttribute() {},
     focus() {},
   };
@@ -98,7 +99,7 @@ function createBrowser() {
   vm.runInContext(fs.readFileSync(require.resolve("../app/storage.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(require.resolve("../app/presentation.js"), "utf8"), sandbox);
   vm.runInContext(fs.readFileSync(require.resolve("../app/game.js"), "utf8"), sandbox);
-  return { window: windowObject, sandbox };
+  return { window: windowObject, sandbox, elements, storage };
 }
 
 function wait(ms) {
@@ -307,6 +308,61 @@ function wait(ms) {
     assert.equal(state.turns, 1, difficulty + " completed turn");
     assert.equal(state.inputLocked, false, difficulty + " input released");
     assert.equal(JSON.stringify(state.enemies), expected.moves, difficulty + " applied planner output");
+  }
+
+  // Exercise real settings button handlers and a completed turn, not just labels.
+  {
+    const customBrowser = createBrowser();
+    const customApi = customBrowser.window;
+    const { elements, storage } = customBrowser;
+    const click = (id) => elements.get(id).listeners.click();
+    const hudDifficulty = () => elements.get("difficulty").textContent;
+    const scores = () => JSON.parse(storage.get("one-more-move-memory-v2")).bestScores;
+    customApi.__ommGetState().gameOver = true;
+    customApi.__ommCommand("settings");
+    elements.get("set-wallCountNum").value = "0";
+    click("settings-save");
+    assert.equal(hudDifficulty(), "STANDARD", "completed board retains its actual configuration");
+    customApi.__ommCommand("daily");
+    const custom = customApi.__ommGetState();
+    assert.equal(hudDifficulty(), "CUSTOM");
+    assert.equal(custom.tuning.walls, 0);
+    assert.equal(custom.difficulty, "standard");
+    const before = scores();
+    custom.walls.clear();
+    custom.player = { x: 5, y: 5 };
+    custom.enemies = [];
+    assert.equal(customApi.__ommMove(1, 0), true);
+    await wait(320);
+    assert.equal(custom.turns, 1);
+    assert.equal(custom.best, 1, "custom survival still advances normally");
+    assert.deepEqual(scores(), before, "custom daily cannot write official scores");
+    assert.equal(elements.get("best").textContent, "—");
+    custom.gameOver = true;
+    customApi.__ommCommand("settings");
+    assert.equal(elements.get("settings-profile").textContent, "CUSTOM");
+    click("settings-reset");
+    assert.equal(elements.get("settings-profile").textContent, "STANDARD");
+    assert.equal(hudDifficulty(), "CUSTOM", "reset cannot relabel completed custom run");
+    click("settings-save");
+    customApi.__ommCommand("daily");
+    const official = customApi.__ommGetState();
+    assert.equal(hudDifficulty(), "STANDARD");
+    assert.equal(official.tuning.walls, 10);
+    official.walls.clear();
+    official.player = { x: 5, y: 5 };
+    official.enemies = [];
+    assert.equal(customApi.__ommMove(1, 0), true);
+    await wait(320);
+    assert.equal(scores()["standard:DAILY-" + official.seed], 1, "default daily still records official score");
+    official.gameOver = true;
+    customApi.__ommCommand("settings");
+    elements.get("set-wallCountNum").value = "0";
+    customApi.__ommCommand("new"); // stale dialog must not modify the live run
+    click("settings-save");
+    customApi.__ommCommand("new");
+    assert.equal(hudDifficulty(), "STANDARD");
+    assert.equal(customApi.__ommGetState().tuning.walls, 10);
   }
 
   console.log("One More Move asynchronous runtime tests passed.");

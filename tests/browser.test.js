@@ -197,4 +197,33 @@ for (const raw of ["{invalid", "null", "[]"]) {
   assert.equal(bootWithStorage(saved).state.difficulty, "standard");
 }
 
+// Every effective gameplay tuning field independently makes a stored run custom.
+const defaults = { version: 2, walls: 10, initialEnemies: 2, initialSpawn: 10,
+  rampSpeed: 15, escapePenalty: 1.5, gapFillBonus: 3 };
+for (const difficulty of ["standard", "hard", "hardcore"]) {
+  for (const [field, value] of Object.entries({ walls: 0, initialEnemies: 1,
+    initialSpawn: 30, rampSpeed: 60, escapePenalty: 0.5, gapFillBonus: 0 })) {
+    const { api, state } = bootWithStorage(JSON.stringify({
+      difficulty, settings: { "one-more-move-tuning-v2": { ...defaults, [field]: value } },
+      bestScores: { [difficulty + ":RUN"]: 42 },
+    }));
+    assert.equal(state.difficulty, difficulty, "AI profile remains unchanged");
+    assert.equal(elements.get("difficulty").textContent, "CUSTOM", field);
+    assert.equal(elements.get("best").textContent, "—", field);
+    assert.equal(state.best, 0, "custom runs must not read official scores");
+    api.__ommCommand("difficulty-next");
+    assert.equal(elements.get("difficulty").textContent, "CUSTOM", "profile cycling cannot hide custom");
+    api.__ommCommand("daily");
+    assert.equal(elements.get("difficulty").textContent, "CUSTOM", "daily remains unranked");
+    api.__ommCommand("restart");
+    assert.equal(elements.get("difficulty").textContent, "CUSTOM", "replay remains unranked");
+  }
+  const { state } = bootWithStorage(JSON.stringify({
+    difficulty, settings: { "one-more-move-tuning-v2": defaults },
+    bestScores: { [difficulty + ":RUN"]: 42 },
+  }));
+  assert.equal(elements.get("difficulty").textContent, difficulty.toUpperCase());
+  assert.equal(state.best, 42, "default tuning retains existing scores");
+}
+
 console.log("One More Move browser smoke test passed.");

@@ -5,7 +5,7 @@ const OMMPresentation = (() => {
   const grid = typeof module !== "undefined" && module.exports ? require("./grid.js") : OMMGrid;
   const config = typeof module !== "undefined" && module.exports ? require("./config.js") : OMMConfig;
   const { manhattan } = grid;
-  const { SETTINGS_VERSION, DEFAULT_TUNING, getEffectiveConfig } = config;
+  const { SETTINGS_VERSION, DEFAULT_TUNING, isCustomTuning, difficultyLabel, getEffectiveConfig } = config;
   const CELL_SIZE = 60;
 
   function createPresentation({ hasDOM, getState, getDifficulty, getTuning, getMuted, saveTuning, performanceNow, runCommand, attemptMove }) {
@@ -126,7 +126,7 @@ const OMMPresentation = (() => {
       controls.ramp.value = controls.rampNum.value = tuning.rampSpeed;
       controls.escape.value = controls.escapeNum.value = tuning.escapePenalty;
       controls.gap.value = controls.gapNum.value = tuning.gapFillBonus;
-      if (ui.settingsProfile) ui.settingsProfile.textContent = difficulty.toUpperCase();
+      if (ui.settingsProfile) ui.settingsProfile.textContent = difficultyLabel(difficulty, tuning);
       ui.settings.classList.remove("hidden");
       ui.settings.setAttribute("aria-hidden", "false");
     }
@@ -152,18 +152,17 @@ const OMMPresentation = (() => {
     }
 
     function resetSettings() {
-      saveTuning({ ...DEFAULT_TUNING });
-      openSettings();
+      if (saveTuning({ ...DEFAULT_TUNING })) openSettings();
+      else closeSettings();
     }
 
     function updateHud() {
       const state = getState();
-      const difficulty = getDifficulty();
       if (!ui || !state) return;
       ui.turns.textContent = String(state.turns);
-      ui.best.textContent = String(state.best);
+      ui.best.textContent = isCustomTuning(state.tuning) ? "—" : String(state.best);
       ui.stage.textContent = String(state.stage);
-      ui.difficulty.textContent = difficulty.toUpperCase();
+      ui.difficulty.textContent = difficultyLabel(state.difficulty, state.tuning);
       ui.seed.textContent = `Seed ${state.seed}`;
       ui.mode.textContent = String(state.seedMode).toUpperCase();
       if (ui.focus) {
@@ -199,7 +198,7 @@ const OMMPresentation = (() => {
       ui.finalTurns.textContent = `Turns Survived: ${state.turns}`;
       ui.deathCause.textContent = cause;
       ui.finalSeed.textContent = `Seed: ${state.seed}`;
-      ui.finalMode.textContent = `Mode: ${state.seedMode}`;
+      ui.finalMode.textContent = `Mode: ${state.seedMode}${isCustomTuning(state.tuning) ? " · CUSTOM (UNRANKED)" : ""}`;
       ui.overlay.classList.remove("hidden");
     }
 
