@@ -421,6 +421,33 @@ function testAudioFixture(raw = null) {
   return { ...effectFixture({ AudioContext: recorder.AudioContext }, raw), ...recorder };
 }
 function frequencies(tones) { return tones.map(tone => tone.frequency[0]?.[0]); }
+// Check the complete gain envelope, not only whether oscillators start.
+// These are schedule assertions; physical loudness is owner-verified.
+function assertSpecialEnvelope(tones, originalPeaks) {
+  assert.equal(tones.length, originalPeaks.length);
+  let summedPeak = 0;
+  for (let i = 0; i < tones.length; i++) {
+    const tone = tones[i];
+    const start = tone.starts[0], end = tone.stops[0], duration = end - start;
+    const level = Math.min(.12, originalPeaks[i] * 2.25);
+    const expected = [[0, start], [level, start + Math.min(.018, duration / 3)],
+      [level * .55, start + duration * .65], [.0001, end - .004], [0, end]];
+    assert.equal(tone.gain.length, expected.length, "special cue has a sustained body and short release");
+    for (let j = 0; j < expected.length; j++) {
+      assert.ok(Math.abs(tone.gain[j][0] - expected[j][0]) < 1e-9, "gain value");
+      assert.ok(Math.abs(tone.gain[j][1] - expected[j][1]) < 1e-9, "gain timestamp");
+      if (j) assert.ok(tone.gain[j][1] > tone.gain[j-1][1], "monotonic automation");
+    }
+    summedPeak += level;
+  }
+  assert.ok(summedPeak <= .32, "conservative summed peak headroom");
+}
+function assertOrdinaryEnvelope(tone, peak) {
+  assert.equal(tone.gain.length, 4, "ordinary cue envelope unchanged");
+  assert.equal(tone.gain[1][0], peak);
+  assert.equal(tone.gain[2][0], .0001);
+}
+
 {
   const { api, state, tones } = testAudioFixture();
   assert.equal(api.__ommCommand("phase"), true);
@@ -434,9 +461,10 @@ function frequencies(tones) { return tones.map(tone => tone.frequency[0]?.[0]); 
   for (const tone of tones) {
     assert.equal(tone.gain[0][0], 0);
     assert.equal(tone.gain.at(-1)[0], 0);
-    assert.ok(Math.max(...tone.gain.map(([v]) => v)) <= .06);
+    assert.ok(Math.max(...tone.gain.map(([v]) => v)) <= .12);
     assert.ok(tone.stops[0] - tone.starts[0] <= .31);
   }
+  assertSpecialEnvelope(tones, [.045, .022]);
   drawFrame(); drawFrame();
   assert.equal(tones.length, 2, "render frames never replay sounds");
   assert.equal(api.__ommCommand("restart"), true);
@@ -450,17 +478,21 @@ function frequencies(tones) { return tones.map(tone => tone.frequency[0]?.[0]); 
   assert.equal(tones.length, 0);
   assert.equal(api.__ommMove(1, 0), true);
   assert.deepEqual(frequencies(tones), [230, 460]);
+  assertSpecialEnvelope(tones, [.055, .017]);
 }
 {
   const { api, state, tones } = testAudioFixture();
   state.tokens.diag = 1;
   assert.equal(api.__ommMove(1, 1), true);
   assert.deepEqual(frequencies(tones), [420]);
+  assertSpecialEnvelope(tones, [.034]);
 }
 {
   const { api, tones } = testAudioFixture();
   assert.equal(api.__ommMove(1, 0), true);
   assert.deepEqual(frequencies(tones), [480, 880, 1320], "actual skipped turn has icy chime");
+  assertOrdinaryEnvelope(tones[0], .06);
+  assertSpecialEnvelope(tones.slice(1), [.032, .012]);
 }
 {
   const { api, state, tones } = testAudioFixture();
@@ -473,12 +505,16 @@ function frequencies(tones) { return tones.map(tone => tone.frequency[0]?.[0]); 
   assert.equal(api.__ommCommand("time-end"), true);
   assert.equal(api.__ommCommand("time-end"), false);
   assert.deepEqual(frequencies(tones), [660, 260]);
+  assertSpecialEnvelope(tones.slice(0, 1), [.045]);
+  assertSpecialEnvelope(tones.slice(1), [.036]);
 }
 {
   const { api, state, tones } = testAudioFixture();
   state.portal = { x: 6, y: 5 };
   assert.equal(api.__ommMove(1, 0), true);
   assert.deepEqual(frequencies(tones), [480, 640, 960]);
+  assertOrdinaryEnvelope(tones[0], .06);
+  assertSpecialEnvelope(tones.slice(1), [.046, .015]);
   assert.equal(state.turns, 0);
 }
 {
@@ -488,12 +524,14 @@ function frequencies(tones) { return tones.map(tone => tone.frequency[0]?.[0]); 
   assert.equal(state.hasExtraLife, true);
   assert.deepEqual(frequencies(tones), [480, 640, 960, 523.25, 659.25, 783.99]);
   assert.ok(tones.slice(0, 3).every(tone => tone.stops.length === 2), "life takes priority over portal");
+  assertSpecialEnvelope(tones.slice(3), [.052, .045, .032]);
 }
 {
   const { api, state, tones } = testAudioFixture();
   state.hasExtraLife = true; state.enemies[0].x = 6; state.enemies[0].y = 5;
   assert.equal(api.__ommMove(1, 0), true);
   assert.deepEqual(frequencies(tones), [980, 330, 660]);
+  assertSpecialEnvelope(tones, [.033, .047, .035]);
   assert.equal(state.gameOver, false);
 }
 {

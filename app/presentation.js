@@ -27,6 +27,11 @@ const OMMPresentation = (() => {
     portal:     { priority: 4, voices: [["sine", 640, 220, 0, .35, .046], ["triangle", 960, 480, 0, .22, .015]] },
   });
 
+  // Keep ordinary ticks and death unchanged. Special motifs need a readable
+  // signal on quiet speakers without increasing the whole game's volume.
+  const SPECIAL_GAIN = 2.25;
+  const SPECIAL_PEAK_CAP = .12;
+
   function createPresentation({ hasDOM, getState, getDifficulty, getTuning, getMuted, saveTuning, performanceNow, runCommand, attemptMove }) {
     let ui = null;
     let audioContext = null;
@@ -600,7 +605,13 @@ const OMMPresentation = (() => {
           oscillator.frequency.setValueAtTime(from, start);
           oscillator.frequency.exponentialRampToValueAtTime(to, end);
           volume.gain.setValueAtTime(0, start);
-          volume.gain.linearRampToValueAtTime(peak, start + Math.min(.018, duration / 3));
+          const special = definition.priority > 0 && kind !== "death";
+          const level = special ? Math.min(SPECIAL_PEAK_CAP, peak * SPECIAL_GAIN) : peak;
+          volume.gain.linearRampToValueAtTime(level, start + Math.min(.018, duration / 3));
+          // The previous full-length exponential decay lost most of its
+          // audible energy in the first few milliseconds. Retain a gentle
+          // body before the short final decay, only for special motifs.
+          if (special) volume.gain.linearRampToValueAtTime(level * .55, start + duration * .65);
           volume.gain.exponentialRampToValueAtTime(.0001, end - .004);
           volume.gain.linearRampToValueAtTime(0, end);
           oscillator.connect(volume);
