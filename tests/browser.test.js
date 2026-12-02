@@ -137,10 +137,11 @@ assert.equal(windowObject.__ommGetState().seed, 1234, "browser boot must create 
 
 // Isolate each boot to verify recovery without leaking globals between runs.
 const source = fs.readFileSync(require.resolve("../app/game.js"), "utf8");
-function bootWithStorage(raw, inaccessible = false) {
+function bootWithStorage(raw, inaccessible = false, audio = {}) {
   const backing = new Map([["one-more-move-memory-v2", raw]]);
   const browser = {
     ...windowObject,
+    ...audio,
     localStorage: {
       getItem(key) { if (inaccessible) throw new Error("Storage blocked"); return backing.get(key) ?? null; },
       setItem(key, value) { if (inaccessible) throw new Error("Storage blocked"); backing.set(key, value); },
@@ -241,9 +242,9 @@ function drawFrame() {
   arcs.length = fills.length = outlines.length = lines.length = 0;
   frame();
 }
-function effectFixture() {
+function effectFixture(audio = {}, raw = null) {
   now += 1000;
-  const fixture = bootWithStorage(null);
+  const fixture = bootWithStorage(raw, false, audio);
   const { state } = fixture;
   state.walls.clear();
   state.player = { x: 5, y: 5 };
@@ -391,4 +392,124 @@ function effectFixture() {
   drawFrame();
   assert.equal(arcs.length, 0, "new run clears previous effects");
 }
-console.log("One More Move browser smoke test passed.");
+// Record schedules, not perceived loudness. No device audio required for this fixture.
+function audioRecorder() {
+  const tones = [];
+  let constructed = 0;
+  class AudioContext {
+    constructor() { constructed++; this.state = "running"; this.destination = {}; }
+    get currentTime() { return now / 1000; }
+    createOscillator() {
+      const tone = { starts: [], stops: [], frequency: [], gain: [] };
+      tones.push(tone);
+      return { frequency: {
+        setValueAtTime: (v, time) => tone.frequency.push([v, time]),
+        exponentialRampToValueAtTime: (v, time) => tone.frequency.push([v, time]),
+      }, start: time => tone.starts.push(time), stop: time => tone.stops.push(time),
+      connect(volume) { tone.gain = volume.events; }, disconnect() {} };
+    }
+    createGain() {
+      const events = [];
+      const record = (v, time) => events.push([v, time]);
+      return { events, gain: { setValueAtTime: record, linearRampToValueAtTime: record, exponentialRampToValueAtTime: record }, connect() {}, disconnect() {} };
+    }
+  }
+  return { AudioContext, tones, constructed: () => constructed };
+}
+function testAudioFixture(raw = null) {
+  const recorder = audioRecorder();
+  return { ...effectFixture({ AudioContext: recorder.AudioContext }, raw), ...recorder };
+}
+function frequencies(tones) { return tones.map(tone => tone.frequency[0]?.[0]); }
+{
+  const { api, state, tones } = testAudioFixture();
+  assert.equal(api.__ommCommand("phase"), true);
+  assert.equal(tones.length, 0, "arming phase is silent");
+  assert.equal(api.__ommMove(1, 1), false);
+  assert.equal(tones.length, 0, "invalid movement is silent");
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.deepEqual(frequencies(tones), [340, 720], "phase motif suppresses ordinary/freeze ticks");
+  assert.equal(state.turns, 1);
+  assert.equal(state.inputLocked, false);
+  for (const tone of tones) {
+    assert.equal(tone.gain[0][0], 0);
+    assert.equal(tone.gain.at(-1)[0], 0);
+    assert.ok(Math.max(...tone.gain.map(([v]) => v)) <= .06);
+    assert.ok(tone.stops[0] - tone.starts[0] <= .31);
+  }
+  drawFrame(); drawFrame();
+  assert.equal(tones.length, 2, "render frames never replay sounds");
+  assert.equal(api.__ommCommand("restart"), true);
+  assert.ok(tones.every(tone => tone.stops.length === 2), "restart cancels pending voices");
+}
+{
+  const { api, state, tones } = testAudioFixture();
+  state.tokens.wall = 1;
+  state.walls.add("6,5");
+  assert.equal(api.__ommCommand("wall"), true);
+  assert.equal(tones.length, 0);
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.deepEqual(frequencies(tones), [230, 460]);
+}
+{
+  const { api, state, tones } = testAudioFixture();
+  state.tokens.diag = 1;
+  assert.equal(api.__ommMove(1, 1), true);
+  assert.deepEqual(frequencies(tones), [420]);
+}
+{
+  const { api, tones } = testAudioFixture();
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.deepEqual(frequencies(tones), [480, 880, 1320], "actual skipped turn has icy chime");
+}
+{
+  const { api, state, tones } = testAudioFixture();
+  state.tokens.timeFreeze = 1;
+  assert.equal(api.__ommCommand("time-start"), true);
+  assert.equal(api.__ommCommand("time-start"), false);
+  assert.deepEqual(frequencies(tones), [660]);
+  drawFrame(); now += 400; drawFrame();
+  assert.equal(tones.length, 1, "time freeze is not a continuous tone");
+  assert.equal(api.__ommCommand("time-end"), true);
+  assert.equal(api.__ommCommand("time-end"), false);
+  assert.deepEqual(frequencies(tones), [660, 260]);
+}
+{
+  const { api, state, tones } = testAudioFixture();
+  state.portal = { x: 6, y: 5 };
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.deepEqual(frequencies(tones), [480, 640, 960]);
+  assert.equal(state.turns, 0);
+}
+{
+  const { api, state, tones } = testAudioFixture();
+  state.stage = 14; state.portal = { x: 6, y: 5 };
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.equal(state.hasExtraLife, true);
+  assert.deepEqual(frequencies(tones), [480, 640, 960, 523.25, 659.25, 783.99]);
+  assert.ok(tones.slice(0, 3).every(tone => tone.stops.length === 2), "life takes priority over portal");
+}
+{
+  const { api, state, tones } = testAudioFixture();
+  state.hasExtraLife = true; state.enemies[0].x = 6; state.enemies[0].y = 5;
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.deepEqual(frequencies(tones), [980, 330, 660]);
+  assert.equal(state.gameOver, false);
+}
+{
+  const { api, state, constructed, tones } = testAudioFixture(JSON.stringify({ muted: true }));
+  assert.equal(api.__ommCommand("phase"), true);
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.equal(state.turns, 1);
+  assert.equal(constructed(), 0);
+  assert.equal(tones.length, 0);
+}
+{
+  const { api, state } = effectFixture({ AudioContext: class {
+    constructor() { this.state = "running"; }
+    createOscillator() { throw Error("audio unavailable"); }
+  } });
+  assert.equal(api.__ommMove(1, 0), true, "audio failure cannot interrupt gameplay");
+  assert.equal(state.turns, 1);
+}
+console.log("One More Move browser smoke and audio event tests passed.");

@@ -10,18 +10,39 @@ const OMMPresentation = (() => {
   const EFFECT_MS = Object.freeze({ phase: 420, wall: 380, diagonal: 240, freeze: 450, lifeEarned: 800, lifeUsed: 650, portal: 450 });
   const BLUE = "#76baff", CYAN = "#8cecff", GOLD = "#ffd36c", WHITE = "#ffffff";
   const MAX_EFFECTS = 24;
+  // Each voice: waveform, start/end Hz, start offset, duration, peak gain.
+  // Fixed, original synthesized motifs; no audio assets, RNG or gameplay timers.
+  const CUES = Object.freeze({
+    move:       { priority: 0, voices: [["triangle", 480, 480, 0, .05, .06]] },
+    enemy:      { priority: 0, voices: [["sine", 140, 140, 0, .08, .08]] },
+    death:      { priority: 6, voices: [["sawtooth", 80, 80, 0, .18, .1]] },
+    phase:      { priority: 3, voices: [["sine", 340, 720, 0, .22, .045], ["triangle", 720, 420, .08, .22, .022]] },
+    wall:       { priority: 3, voices: [["sine", 230, 155, 0, .25, .055], ["sine", 460, 310, .025, .17, .017]] },
+    diagonal:   { priority: 3, voices: [["triangle", 420, 760, 0, .15, .034]] },
+    freeze:     { priority: 2, voices: [["sine", 880, 880, 0, .22, .032], ["sine", 1320, 1320, .045, .205, .012]] },
+    "time-start": { priority: 2, voices: [["sine", 660, 260, 0, .3, .045]] },
+    "time-end":   { priority: 2, voices: [["sine", 260, 540, 0, .2, .036]] },
+    lifeEarned: { priority: 5, voices: [["sine", 523.25, 523.25, 0, .28, .052], ["sine", 659.25, 659.25, .12, .32, .045], ["triangle", 783.99, 783.99, .24, .36, .032]] },
+    lifeUsed:   { priority: 5, voices: [["triangle", 980, 300, 0, .10, .033], ["sine", 330, 440, .10, .25, .047], ["sine", 660, 660, .24, .26, .035]] },
+    portal:     { priority: 4, voices: [["sine", 640, 220, 0, .35, .046], ["triangle", 960, 480, 0, .22, .015]] },
+  });
 
   function createPresentation({ hasDOM, getState, getDifficulty, getTuning, getMuted, saveTuning, performanceNow, runCommand, attemptMove }) {
     let ui = null;
     let audioContext = null;
+    let activeCue = null;
+    let resumePending = false;
+    let pendingCue = null;
     let animationRunning = false;
     let effectRunId = null;
     let visualEffects = [];
     const motionPreference = hasDOM ? window.matchMedia?.("(prefers-reduced-motion: reduce)") : null;
 
     function emitEffect(gameState, kind, points, enemyIds = []) {
-      if (!hasDOM || getState() !== gameState || !Object.hasOwn(EFFECT_MS, kind)) return;
+      if (!hasDOM || getState() !== gameState || !Object.hasOwn(CUES, kind)) return;
       syncEffectRun(gameState);
+      playCue(kind);
+      if (!Object.hasOwn(EFFECT_MS, kind)) return;
       const now = performanceNow();
       visualEffects = visualEffects.filter(effect => now - effect.started < EFFECT_MS[effect.kind]);
       visualEffects.push({ kind, started: now, stage: gameState.stage,
@@ -33,6 +54,8 @@ const OMMPresentation = (() => {
       if (effectRunId !== gameState.runId) {
         effectRunId = gameState.runId;
         visualEffects = [];
+        pendingCue = null;
+        stopCue();
         if (!gameState.effects.statusUntil) ui?.status?.classList.add("hidden");
         if (!gameState.effects.stageBannerUntil) ui?.stageBanner?.classList.add("hidden");
       }
@@ -97,11 +120,13 @@ const OMMPresentation = (() => {
       ui.settingsSave?.addEventListener("click", persistSettingsFromUI);
       ui.settingsReset?.addEventListener("click", resetSettings);
       ui.canvas?.addEventListener("click", () => ui.canvas.focus());
+      window.addEventListener("pointerdown", ensureAudio, true);
       window.addEventListener("keydown", handleKeyDown);
       window.addEventListener("keyup", handleKeyUp);
     }
 
     function handleKeyDown(event) {
+      ensureAudio();
       const key = event.key.toLowerCase();
       const blocked = ["arrowup", "arrowdown", "arrowleft", "arrowright", "w", "a", "s", "d", " ", "escape"];
       if (blocked.includes(key)) event.preventDefault();
@@ -497,32 +522,96 @@ const OMMPresentation = (() => {
       window.requestAnimationFrame(frame);
     }
 
-    function ensureAudio() {
-      if (!hasDOM || audioContext || getMuted()) return;
-      try {
-        audioContext = new (window.AudioContext || window.webkitAudioContext)();
-      } catch {
-        audioContext = null;
+    function stopCue() {
+      if (!activeCue) return;
+      const cue = activeCue;
+      activeCue = null;
+      for (const { oscillator, volume } of cue.nodes) {
+        try { oscillator.stop(); } catch {}
+        try { oscillator.disconnect(); volume.disconnect(); } catch {}
       }
     }
 
-    function playTone(frequency, duration, type, gain) {
-      ensureAudio();
-      if (!audioContext || getMuted()) return;
-      const oscillator = audioContext.createOscillator();
-      const volume = audioContext.createGain();
-      oscillator.type = type;
-      oscillator.frequency.value = frequency;
-      volume.gain.value = gain;
-      oscillator.connect(volume);
-      volume.connect(audioContext.destination);
-      oscillator.start();
-      oscillator.stop(audioContext.currentTime + duration);
+    function ensureAudio() {
+      if (!hasDOM || getMuted()) return null;
+      try {
+        if (!audioContext) {
+          const Audio = window.AudioContext || window.webkitAudioContext;
+          if (!Audio) return null;
+          audioContext = new Audio();
+        }
+        if ((audioContext.state === "suspended" || audioContext.state === "interrupted") && !resumePending) {
+          resumePending = true;
+          Promise.resolve(audioContext.resume()).then(() => {
+            resumePending = false;
+            const cue = pendingCue;
+            pendingCue = null;
+            // A locked browser may resume much later; never replay stale actions.
+            if (cue && getState() === cue.state && !getMuted() &&
+                performanceNow() - cue.requested <= 120 && audioContext.state === "running") {
+              playCue(cue.kind);
+            }
+          }).catch(() => { resumePending = false; pendingCue = null; });
+        }
+        return audioContext;
+      } catch {
+        resumePending = false;
+        pendingCue = null;
+        return null;
+      }
     }
 
-    function playMoveSound() { playTone(480, 0.05, "triangle", 0.06); }
-    function playEnemySound() { playTone(140, 0.08, "sine", 0.08); }
-    function playDeathSound() { playTone(80, 0.18, "sawtooth", 0.1); }
+    function playCue(kind) {
+      if (!hasDOM || getMuted() || !Object.hasOwn(CUES, kind)) return;
+      const ctx = ensureAudio();
+      if (!ctx) return;
+      const definition = CUES[kind];
+      if (ctx.state !== "running") {
+        if (resumePending && (!pendingCue || definition.priority >= CUES[pendingCue.kind].priority)) {
+          pendingCue = { kind, state: getState(), requested: performanceNow() };
+        }
+        return;
+      }
+      try {
+        const now = ctx.currentTime;
+        // A single motif at a time: revival takes precedence over portal/movement,
+        // ordinary ticks never interrupt an ability, and no continuous freeze audio.
+        if (activeCue && now < activeCue.until && activeCue.priority > definition.priority) return;
+        stopCue();
+        const cue = { priority: definition.priority, until: now, nodes: [] };
+        activeCue = cue;
+        for (const [type, from, to, offset, duration, peak] of definition.voices) {
+          const start = now + offset, end = start + duration;
+          const oscillator = ctx.createOscillator();
+          const volume = ctx.createGain();
+          cue.nodes.push({ oscillator, volume });
+          oscillator.type = type;
+          oscillator.frequency.setValueAtTime(from, start);
+          oscillator.frequency.exponentialRampToValueAtTime(to, end);
+          volume.gain.setValueAtTime(0, start);
+          volume.gain.linearRampToValueAtTime(peak, start + Math.min(.018, duration / 3));
+          volume.gain.exponentialRampToValueAtTime(.0001, end - .004);
+          volume.gain.linearRampToValueAtTime(0, end);
+          oscillator.connect(volume);
+          volume.connect(ctx.destination);
+          oscillator.onended = () => {
+            try { oscillator.disconnect(); volume.disconnect(); } catch {}
+            cue.nodes = cue.nodes.filter(node => node.oscillator !== oscillator);
+            if (activeCue === cue && !cue.nodes.length) activeCue = null;
+          };
+          oscillator.start(start);
+          oscillator.stop(end);
+          cue.until = Math.max(cue.until, end);
+        }
+      } catch {
+        // Presentation failures must never reject an otherwise legal game command.
+        stopCue();
+      }
+    }
+
+    function playMoveSound() { playCue("move"); }
+    function playEnemySound() { playCue("enemy"); }
+    function playDeathSound() { playCue("death"); }
 
     function focusCanvas() { ui.canvas?.focus(); }
 
