@@ -51,6 +51,15 @@ $key = Install
 # Reinstall exercises the stock old-version update/uninstall path.
 $key = Install
 Write-Host 'REINSTALL PASS'
+# A copy of an old uninstaller at a different directory must not redirect
+# removal to the registered installation. This copied binary is test-only.
+$staleDir = Join-Path $root 'Stale Copy'
+New-Item -ItemType Directory -Path $staleDir | Out-Null
+$staleExe = Join-Path $staleDir 'Uninstall One More Move.exe'
+Copy-Item -LiteralPath $uninstaller -Destination $staleExe
+$p = Start-Process -FilePath $staleExe -ArgumentList '/S /allusers' -Wait -PassThru
+if ($p.ExitCode -eq 0 -or !(Test-Path $exe) -or (Entries $hklm).Count -ne 1 -or (Get-FileHash $asar -Algorithm SHA256).Hash -ne $expected) { throw 'Stale copy redirected or falsely reported success' }
+Write-Host 'STALE UNINSTALLER PASS: different target refused'
 # Simulate lost install-location metadata, not a real user's registry.
 Remove-ItemProperty -LiteralPath $key -Name InstallLocation
 try {
@@ -70,4 +79,18 @@ $key = Install
 Write-Host 'ORPHAN REPAIR PASS: registered matching installed payload'
 Uninstall
 if (Test-Path $key) { throw 'Internal installation registration still present after repair' }
-Write-Host 'LIFECYCLE PASS: install, reinstall, lost-registration guard, orphan repair, uninstall and data preservation'
+# Conflicting registration from a legacy per-user installer must be refused.
+# Use only the product-specific GUID discovered from the disposable test install.
+$userKey = $key.Replace('HKLM:', 'HKCU:')
+if (Test-Path $userKey) { throw 'Unexpected legacy key' }
+New-Item -Path $userKey -Force | Out-Null
+New-ItemProperty -LiteralPath $userKey -Name InstallLocation -Value (Join-Path $root 'Legacy Per User') -PropertyType String | Out-Null
+try {
+  $p = Start-Process -FilePath $installer -ArgumentList "/S /allusers /D=$dest" -Wait -PassThru
+  if ($p.ExitCode -eq 0 -or (Test-Path $dest) -or (Entries $hklm).Count -ne 0) { throw 'Conflicting scope was not refused' }
+  Write-Host 'LEGACY SCOPE PASS: refused without installing'
+} finally {
+  Remove-Item -LiteralPath $userKey
+}
+Assert-Data
+Write-Host 'LIFECYCLE PASS: install, reinstall, stale-uninstaller refusal, lost-registration guard, orphan repair, legacy scope refusal, uninstall and data preservation'

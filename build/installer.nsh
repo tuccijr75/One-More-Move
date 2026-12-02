@@ -4,7 +4,10 @@
   ; Do not automatically migrate a legacy per-user registration using a different
   ; uninstaller. The owner must remove that copy first.
   ReadRegStr $R8 HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
+  StrCmp $R8 "" 0 omm_install_scope_conflict
+  ReadRegStr $R8 HKCU "${UNINSTALL_REGISTRY_KEY}" UninstallString
   StrCmp $R8 "" omm_install_scope_ok
+  omm_install_scope_conflict:
   MessageBox MB_ICONSTOP|MB_OK "A per-user One More Move installation is registered. Remove it first, then run this all-users installer. Saved scores are not removed by this installer." /SD IDOK
   SetErrorLevel 1
   Quit
@@ -16,6 +19,11 @@
   ReadRegStr $R8 HKLM "${INSTALL_REGISTRY_KEY}" InstallLocation
   StrCmp $R8 "" omm_uninstall_invalid
   StrCmp $R8 $INSTDIR 0 omm_uninstall_invalid
+  ; Stock un.onInit sets OUTDIR to the original uninstall target before
+  ; initMultiUser resolves INSTDIR from the registry. Refuse a redirected target.
+  GetFullPathName $R8 "$INSTDIR"
+  GetFullPathName $R9 "$OUTDIR"
+  StrCmp $R8 $R9 0 omm_uninstall_invalid
   IfFileExists "$INSTDIR\${APP_EXECUTABLE_FILENAME}" 0 omm_uninstall_invalid
   IfFileExists "$INSTDIR\resources\app.asar" omm_uninstall_valid omm_uninstall_invalid
   omm_uninstall_invalid:
@@ -48,6 +56,6 @@
   IfFileExists "$INSTDIR\*.*" 0 omm_files_removed
   DetailPrint "Removal incomplete: $INSTDIR"
   SetErrorLevel 1
-  Abort "One More Move could not remove its installation directory. Registration has been retained; close the game and retry."
+  Abort "One More Move could not remove its installation directory. Registration has been retained; close the game and retry, or repair the same directory first."
   omm_files_removed:
 !macroend
