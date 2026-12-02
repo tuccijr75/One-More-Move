@@ -11,6 +11,8 @@ on:
       - 'package-lock.json'
       - 'main.js'
       - 'scripts/build-web.js'
+      - 'scripts/check-release-audit.js'
+      - 'scripts/check-desktop-payload.js'
       - '.github/workflows/release-qa.yml'
 
 permissions:
