@@ -86,6 +86,8 @@ jobs:
           if (!(Test-Path $asar)) { throw 'Missing app.asar' }
           $entries = @(node node_modules/@electron/asar/bin/asar.js list $asar)
           if ($LASTEXITCODE -ne 0 -or $entries.Count -eq 0) { throw 'ASAR inspection failed' }
+          node scripts/check-desktop-payload.js $asar
+          if ($LASTEXITCODE -ne 0) { throw 'ASAR source parity failed' }
           $physical = @(Get-ChildItem dist/desktop/win-unpacked -Recurse -File | ForEach-Object FullName)
           $forbidden = 'playwright|[\\/]tests[\\/]release|[\\/]ms-playwright[\\/]'
           if (($entries + $physical) -match $forbidden) { throw 'QA files leaked into production' }
