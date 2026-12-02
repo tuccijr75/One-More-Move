@@ -32,14 +32,22 @@ function createElement(id) {
   };
 }
 
+let now = 1000, frame, reducedMotion = false;
+const arcs = [], fills = [], outlines = [], lines = [];
+let strokeColor, fillColor;
 const context2d = {
   clearRect() {},
-  fillRect() {},
-  strokeRect() {},
+  fillRect(...args) { fills.push([fillColor, ...args]); },
+  strokeRect(...args) { outlines.push([strokeColor, ...args]); },
+  beginPath() {},
+  arc(...args) { arcs.push([strokeColor, ...args]); },
+  moveTo() {},
+  lineTo(...args) { lines.push([strokeColor, ...args]); },
+  stroke() {},
   save() {},
   restore() {},
-  set fillStyle(value) {},
-  set strokeStyle(value) {},
+  set fillStyle(value) { fillColor = value; },
+  set strokeStyle(value) { strokeColor = value; },
   set shadowColor(value) {},
   set shadowBlur(value) {},
   set globalAlpha(value) {},
@@ -65,7 +73,8 @@ const windowObject = {
     setItem: (key, value) => storage.set(key, value),
   },
   addEventListener() {},
-  requestAnimationFrame() {},
+  requestAnimationFrame(callback) { frame = callback; },
+  matchMedia() { return { get matches() { return reducedMotion; } }; },
   prompt() { return null; },
   alert() {},
 };
@@ -82,7 +91,7 @@ const context = {
       return values;
     },
   },
-  performance: { now: () => 1000 },
+  performance: { now: () => now },
   console,
   Date,
   Math,
@@ -226,4 +235,125 @@ for (const difficulty of ["standard", "hard", "hardcore"]) {
   assert.equal(state.best, 42, "default tuning retains existing scores");
 }
 
+// Exercise the actual browser command -> canvas pipeline with a controlled visual clock.
+function drawFrame() {
+  arcs.length = fills.length = outlines.length = lines.length = 0;
+  frame();
+}
+function effectFixture() {
+  now += 1000;
+  const fixture = bootWithStorage(null);
+  const { state } = fixture;
+  state.walls.clear();
+  state.player = { x: 5, y: 5 };
+  state.enemies = [{ id: 0, x: 0, y: 0, phase: 0, stunned: 0, intent: null, intentLock: 0 }];
+  state.portal = null;
+  state.nextPortalAtTurn = 999;
+  state.nextSpawnTurn = 999;
+  // Freeze the next enemy turn in these fixtures to avoid real timers.
+  state.freezeNext = true;
+  return fixture;
+}
+{
+  const { api, state } = effectFixture();
+  assert.equal(api.__ommCommand("phase"), true);
+  assert.equal(api.__ommMove(1, 1), false, "invalid phase emits no afterimage");
+  drawFrame();
+  assert.equal(fills.some(([color]) => color === "#76baff"), false);
+  assert.equal(api.__ommMove(1, 0), true);
+  drawFrame();
+  assert.equal(fills.filter(([color]) => color === "#76baff").length, 2);
+  assert.equal(state.turns, 1);
+  assert.equal(state.inputLocked, false, "visual duration does not lock input");
+  now += 200;
+  drawFrame();
+  assert.equal(fills.some(([color]) => color === "#76baff"), false);
+  assert.equal(outlines.some(([color]) => color === "#8cecff"), true, "freeze lasts independently");
+  now += 100;
+  drawFrame();
+  assert.equal(outlines.some(([color]) => color === "#8cecff"), false);
+}
+{
+  const { api, state } = effectFixture();
+  state.tokens.wall = 1;
+  state.walls.add("6,5");
+  assert.equal(api.__ommCommand("wall"), true);
+  drawFrame();
+  assert.equal(arcs.length, 0, "arming is not traversal");
+  assert.equal(api.__ommMove(1, 0), true);
+  drawFrame();
+  assert.equal(arcs.filter(([color]) => color === "#76baff").length, 2);
+  now += 250;
+  drawFrame();
+  assert.equal(arcs.length, 0);
+}
+{
+  const { api, state } = effectFixture();
+  state.tokens.diag = 1;
+  assert.equal(api.__ommMove(1, 1), true);
+  drawFrame();
+  assert.equal(lines.some(([color]) => color === "#76baff"), true);
+  now += 150;
+  drawFrame();
+  assert.equal(lines.length, 0);
+}
+{
+  const { api, state } = effectFixture();
+  state.tokens.timeFreeze = 1;
+  assert.equal(api.__ommCommand("time-start"), true);
+  drawFrame();
+  assert.equal(outlines.some(([color]) => color === "#8cecff"), true);
+  assert.equal(fills.some(([color]) => color === "#a45a5a"), true);
+  assert.equal(api.__ommCommand("time-end"), true);
+  drawFrame();
+  assert.equal(outlines.some(([color]) => color === "#8cecff"), false);
+}
+{
+  const { api, state } = effectFixture();
+  state.stage = 14;
+  state.portal = { x: 6, y: 5 };
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.equal(state.stage, 15);
+  assert.equal(state.turns, 0, "portal remains zero-turn");
+  assert.equal(state.hasExtraLife, true);
+  assert.equal(elements.get("status").textContent, "EXTRA LIFE EARNED");
+  drawFrame();
+  assert.equal(arcs.some(([color]) => color === "#ffffff"), true);
+  assert.equal(arcs.some(([color]) => color === "#ffd36c"), true);
+  reducedMotion = true;
+  drawFrame();
+  const staticRadii = arcs.map(arc => arc[3]);
+  now += 100;
+  drawFrame();
+  assert.deepEqual(arcs.map(arc => arc[3]), staticRadii, "reduced motion has static geometry");
+  reducedMotion = false;
+  now += 250;
+  drawFrame();
+  assert.equal(arcs.some(([color]) => color === "#ffffff"), false);
+  assert.equal(arcs.some(([color]) => color === "#ffd36c"), true);
+  now += 450;
+  drawFrame();
+  assert.equal(arcs.length, 0);
+  assert.equal(elements.get("status").classList.contains("hidden"), false, "legacy status expires after its deadline");
+  now++;
+  drawFrame();
+  assert.equal(elements.get("status").classList.contains("hidden"), true);
+}
+{
+  const { api, state } = effectFixture();
+  state.hasExtraLife = true;
+  state.enemies[0].x = 6;
+  state.enemies[0].y = 5;
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.equal(state.hasExtraLife, false);
+  assert.equal(state.gameOver, false);
+  drawFrame();
+  assert.equal(arcs.filter(([color]) => color === "#ffd36c").length, 6);
+  now += 300;
+  drawFrame();
+  assert.equal(arcs.filter(([color]) => color === "#ffd36c").length, 1);
+  assert.equal(api.__ommCommand("restart"), true);
+  drawFrame();
+  assert.equal(arcs.length, 0, "new run clears previous effects");
+}
 console.log("One More Move browser smoke test passed.");

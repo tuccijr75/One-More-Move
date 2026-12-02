@@ -442,3 +442,8 @@ input[type="range"] {
   input[type="number"] { font-size: 16px; }
   .touch-special { grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); }
 }
+
+/* System reduced-motion preference also suppresses the existing HUD transition. */
+@media (prefers-reduced-motion: reduce) {
+  .hud { transition: none; }
+}
