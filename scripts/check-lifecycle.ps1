@@ -20,6 +20,20 @@ function Invoke-Bounded([string]$binary, [string]$arguments, [string]$label) {
   $p = Start-Process -FilePath $binary -ArgumentList $arguments -PassThru
   if (!$p.WaitForExit(90000)) {
     Log "TIMEOUT $label PID=$($p.Id)"
+    # Collect only the disposable test process tree and target state.
+    try {
+      $processes = @(Get-CimInstance Win32_Process)
+      $ids = @([uint32]$p.Id)
+      do {
+        $previous = $ids.Count
+        $ids = @($ids + @($processes | Where-Object { $_.ParentProcessId -in $ids } | ForEach-Object ProcessId) | Select-Object -Unique)
+      } while ($ids.Count -gt $previous)
+      foreach ($proc in ($processes | Where-Object { $_.ProcessId -in $ids })) {
+        $window = Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue
+        Log ("PROCESS PID={0} PPID={1} Name={2} Window={3}" -f $proc.ProcessId, $proc.ParentProcessId, $proc.Name, $window.MainWindowTitle)
+      }
+      Log ("TARGET exists={0} executable={1} asar={2} uninstaller={3}" -f (Test-Path $dest), (Test-Path $exe), (Test-Path $asar), (Test-Path $uninstaller))
+    } catch { Log "Timeout evidence unavailable: $($_.Exception.Message)" }
     # Disposable hosted runner only; terminate only this test process tree.
     & taskkill.exe /PID $p.Id /T /F | Out-Null
     throw "Lifecycle process timed out: $label"
@@ -53,8 +67,8 @@ Set-Content -LiteralPath $sentinel -Value 'preserve-user-data' -NoNewline
 function Assert-Data {
   if (!(Test-Path $sentinel) -or (Get-Content -LiteralPath $sentinel -Raw) -ne 'preserve-user-data') { throw 'User data was not preserved' }
 }
-function Install {
-  $exit = Invoke-Bounded $installer "/S /allusers /D=$dest" 'install/reinstall'
+function Install([string]$label = "install") {
+  $exit = Invoke-Bounded $installer "/S /allusers /D=$dest" $label
   if ($exit -ne 0) { throw "Install exit $exit" }
   if (!(Test-Path $exe) -or !(Test-Path $uninstaller) -or !(Test-Path $asar)) { throw 'Missing installed payload' }
   if ((Get-FileHash $asar -Algorithm SHA256).Hash -ne $expected) { throw 'Installed ASAR differs from qualified source' }
@@ -77,7 +91,7 @@ function Uninstall {
 }
 $key = Install
 # Reinstall exercises the stock old-version update/uninstall path.
-$key = Install
+$key = Install 'reinstall'
 Log 'REINSTALL PASS'
 # A copy of an old uninstaller at a different directory must not redirect
 # removal to the registered installation. This copied binary is test-only.
@@ -103,7 +117,7 @@ if (Test-Path $key) { throw 'Internal installation registration still present' }
 # Simulated orphan: an unregistered old directory with actual game payload.
 New-Item -ItemType Directory -Path $dest | Out-Null
 Copy-Item -Path 'dist/desktop/win-unpacked/*' -Destination $dest -Recurse -Force
-$key = Install
+$key = Install 'orphan repair'
 Log 'ORPHAN REPAIR PASS: registered matching installed payload'
 # Also exercise the ordinary installed uninstaller bootstrap, not just the
 # copied NSIS worker. Verify its actual effects after the launcher exits.

@@ -11,6 +11,11 @@
   SetErrorLevel 1
   Quit
   omm_game_closed:
+  !ifndef BUILD_UNINSTALLER
+    ; The parent installer must not hold the old directory as its CWD
+    ; while ExecWait runs the old uninstaller.
+    SetOutPath "$TEMP"
+  !endif
 !macroend
 
 !macro customInit
@@ -25,6 +30,26 @@
   SetErrorLevel 1
   Quit
   omm_install_scope_ok:
+  ; The stock .onInit sets OUTDIR to INSTDIR before resolving the registry.
+  ; Release it now; installSection sets OUTDIR back after old-version removal.
+  SetOutPath "$TEMP"
+!macroend
+
+; Replace the stock failure dialog (which lacks a silent default). Never
+; proceed to overwrite a registered installation if old removal failed.
+!macro customUnInstallCheck
+  IfErrors omm_old_remove_failed
+  StrCmp $R0 "0" 0 omm_old_remove_failed
+  StrCmp $uninstallString "" omm_old_remove_ok
+  IfFileExists "$installationDir\${APP_EXECUTABLE_FILENAME}" omm_old_remove_failed
+  IfFileExists "$installationDir\resources\app.asar" omm_old_remove_failed
+  Goto omm_old_remove_ok
+  omm_old_remove_failed:
+  DetailPrint "Old-version removal failed (exit $R0)."
+  MessageBox MB_ICONSTOP|MB_OK "One More Move could not remove the previous installation. Close the game and verify the registered installation before retrying." /SD IDOK
+  SetErrorLevel 2
+  Quit
+  omm_old_remove_ok:
 !macroend
 
 !macro customUnInit
@@ -60,7 +85,9 @@
       Call un.restoreFiles
       Pop $R0
       SetErrorLevel 1
-      Abort "One More Move is busy. Close the game and retry."
+      MessageBox MB_ICONSTOP|MB_OK "One More Move is busy. Close the game and retry." /SD IDOK
+      SetErrorLevel 1
+      Quit
     ${endif}
   ${endif}
   SetOutPath $TEMP
@@ -69,6 +96,14 @@
   IfFileExists "$INSTDIR\*.*" 0 omm_files_removed
   DetailPrint "Removal incomplete: $INSTDIR"
   SetErrorLevel 1
-  Abort "One More Move could not remove its installation directory. Registration has been retained; close the game and retry, or repair the same directory first."
+  ; During an upgrade, restore the staged payload if directory removal failed.
+  ${if} ${isUpdated}
+    Push ""
+    Call un.restoreFiles
+    Pop $R0
+  ${endif}
+  MessageBox MB_ICONSTOP|MB_OK "One More Move could not remove its installation directory. Registration has been retained; close the game and retry, or repair the same directory first." /SD IDOK
+  SetErrorLevel 1
+  Quit
   omm_files_removed:
 !macroend
