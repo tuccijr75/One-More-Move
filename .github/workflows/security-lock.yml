@@ -24,7 +24,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/omm-security"
           cp package.json package-lock.json "$RUNNER_TEMP/omm-security/"
           cd "$RUNNER_TEMP/omm-security"
-          npm pkg set 'overrides.tar@^7=8.0.4' 'overrides.minimatch@>=7 <11.0.8=11.0.10'
+          node -e 'const fs=require("node:fs"),p=require("./package.json"); p.overrides={"tar@^7":"8.0.4","minimatch@>=7 <11.0.8":"11.0.10"}; fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")'
           npm install --package-lock-only --ignore-scripts --no-audit --no-fund
           node -e 'const a=require("node:assert/strict"),p=require("./package.json"),l=require("./package-lock.json"); a.deepEqual(p.overrides,{"tar@^7":"8.0.4","minimatch@>=7 <11.0.8":"11.0.10"}); a.equal(l.packages[""].devDependencies.electron,"45.5.0"); a.equal(l.packages[""].devDependencies["electron-builder"],"26.18.0"); for(const [k,v] of Object.entries(l.packages)){if(/node_modules\/tar$/.test(k))a.equal(v.version,"8.0.4"); if(/node_modules\/minimatch$/.test(k)&&Number(v.version.split(".")[0])>=7)a.equal(v.version,"11.0.10")}'
           npm audit --json > audit.json
