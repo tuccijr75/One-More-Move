@@ -27,8 +27,10 @@ const OMMPresentation = (() => {
     portal:     { priority: 4, voices: [["sine", 640, 220, 0, .35, .046], ["triangle", 960, 480, 0, .22, .015]] },
   });
 
-  // Keep ordinary ticks and death unchanged. Special motifs need a readable
-  // signal on quiet speakers without increasing the whole game's volume.
+  // Raise the common output level after owner-confirmed low audibility.
+  // Only one motif is connected at a time. The conservative sum of all
+  // voice peaks in the loudest motif is .87075 at this master gain.
+  const MASTER_GAIN = 3;
   const SPECIAL_GAIN = 2.25;
   const SPECIAL_PEAK_CAP = .12;
 
@@ -606,7 +608,7 @@ const OMMPresentation = (() => {
           oscillator.frequency.exponentialRampToValueAtTime(to, end);
           volume.gain.setValueAtTime(0, start);
           const special = definition.priority > 0 && kind !== "death";
-          const level = special ? Math.min(SPECIAL_PEAK_CAP, peak * SPECIAL_GAIN) : peak;
+          const level = MASTER_GAIN * (special ? Math.min(SPECIAL_PEAK_CAP, peak * SPECIAL_GAIN) : peak);
           volume.gain.linearRampToValueAtTime(level, start + Math.min(.018, duration / 3));
           // The previous full-length exponential decay lost most of its
           // audible energy in the first few milliseconds. Retain a gentle

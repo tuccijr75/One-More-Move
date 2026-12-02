@@ -429,7 +429,7 @@ function assertSpecialEnvelope(tones, originalPeaks) {
   for (let i = 0; i < tones.length; i++) {
     const tone = tones[i];
     const start = tone.starts[0], end = tone.stops[0], duration = end - start;
-    const level = Math.min(.12, originalPeaks[i] * 2.25);
+    const level = 3 * Math.min(.12, originalPeaks[i] * 2.25);
     const expected = [[0, start], [level, start + Math.min(.018, duration / 3)],
       [level * .55, start + duration * .65], [.0001, end - .004], [0, end]];
     assert.equal(tone.gain.length, expected.length, "special cue has a sustained body and short release");
@@ -440,12 +440,40 @@ function assertSpecialEnvelope(tones, originalPeaks) {
     }
     summedPeak += level;
   }
-  assert.ok(summedPeak <= .32, "conservative summed peak headroom");
+  assert.ok(summedPeak <= .9, "conservative summed peak headroom at master output");
 }
 function assertOrdinaryEnvelope(tone, peak) {
   assert.equal(tone.gain.length, 4, "ordinary cue envelope unchanged");
-  assert.equal(tone.gain[1][0], peak);
+  assert.ok(Math.abs(tone.gain[1][0] - 3 * peak) < 1e-9, "ordinary cue is amplified threefold");
   assert.equal(tone.gain[2][0], .0001);
+  assert.equal(tone.gain[0][0], 0);
+  assert.equal(tone.gain.at(-1)[0], 0);
+}
+
+// Independently exercise the presentation-owned ordinary sound entry points.
+// All use the real scheduler with the recording AudioContext, not mock cues.
+{
+  const recorder = audioRecorder();
+  const originalAudio = windowObject.AudioContext;
+  windowObject.AudioContext = recorder.AudioContext;
+  try {
+    const presentation = vm.runInContext("OMMPresentation", context).createPresentation({
+      hasDOM: true, getState: () => null, getMuted: () => false, performanceNow: () => now,
+    });
+    presentation.playMoveSound();
+    now += 1000;
+    presentation.playEnemySound();
+    now += 1000;
+    presentation.playDeathSound();
+    assert.deepEqual(frequencies(recorder.tones), [480, 140, 80]);
+    [.06, .08, .1].forEach((peak, i) => assertOrdinaryEnvelope(recorder.tones[i], peak));
+    [ .05, .08, .18 ].forEach((duration, i) => {
+      const tone = recorder.tones[i];
+      assert.ok(Math.abs(tone.stops[0] - tone.starts[0] - duration) < 1e-9);
+    });
+  } finally {
+    windowObject.AudioContext = originalAudio;
+  }
 }
 
 {
@@ -461,7 +489,7 @@ function assertOrdinaryEnvelope(tone, peak) {
   for (const tone of tones) {
     assert.equal(tone.gain[0][0], 0);
     assert.equal(tone.gain.at(-1)[0], 0);
-    assert.ok(Math.max(...tone.gain.map(([v]) => v)) <= .12);
+    assert.ok(Math.max(...tone.gain.map(([v]) => v)) <= .36);
     assert.ok(tone.stops[0] - tone.starts[0] <= .31);
   }
   assertSpecialEnvelope(tones, [.045, .022]);
