@@ -40,9 +40,17 @@ jobs:
           node scripts/check-desktop-payload.js dist/desktop/win-unpacked/resources/app.asar
           if ($LASTEXITCODE -ne 0) { throw 'ASAR source parity failed' }
       - name: Qualify real Windows installer lifecycle
+        timeout-minutes: 8
         shell: pwsh
         run: |
           & scripts/check-lifecycle.ps1
+      - name: Upload lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-lifecycle-evidence
+          path: dist/release-isolation/lifecycle.log
+          if-no-files-found: warn
       - name: Record installer hashes
         shell: pwsh
         run: |

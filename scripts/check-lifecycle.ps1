@@ -6,6 +6,34 @@ $dest = Join-Path $root 'One More Move'
 $artifact = (Get-ChildItem dist/desktop -Filter '*.exe' -File)
 if (@($artifact).Count -ne 1) { throw 'Expected exactly one installer' }
 $installer = $artifact.FullName
+# Use the actual NSIS worker for exit-code tests: its bootstrap process can
+# return success before the copied temporary uninstaller finishes.
+$evidence = Join-Path (Join-Path (Get-Location) 'dist/release-isolation') 'lifecycle.log'
+New-Item -ItemType Directory -Force (Split-Path $evidence) | Out-Null
+function Log([string]$message) {
+  $line = "$(Get-Date -Format o) $message"
+  Add-Content -LiteralPath $evidence -Value $line
+  Write-Host $line
+}
+function Invoke-Bounded([string]$binary, [string]$arguments, [string]$label) {
+  Log "START $label"
+  $p = Start-Process -FilePath $binary -ArgumentList $arguments -PassThru
+  if (!$p.WaitForExit(90000)) {
+    Log "TIMEOUT $label PID=$($p.Id)"
+    # Disposable hosted runner only; terminate only this test process tree.
+    & taskkill.exe /PID $p.Id /T /F | Out-Null
+    throw "Lifecycle process timed out: $label"
+  }
+  $p.Refresh()
+  Log "EXIT $label code=$($p.ExitCode)"
+  return $p.ExitCode
+}
+function Invoke-Uninstall([string]$original, [string]$target, [string]$label) {
+  $worker = Join-Path $root ("worker-" + [guid]::NewGuid().ToString() + ".exe")
+  Copy-Item -LiteralPath $original -Destination $worker
+  # NSIS _?= bypasses the bootstrap copy, must be last and unquoted.
+  return (Invoke-Bounded $worker "/S /allusers _?=$target" $label)
+}
 $expected = (Get-FileHash dist/desktop/win-unpacked/resources/app.asar -Algorithm SHA256).Hash
 $exe = Join-Path $dest 'One More Move.exe'
 $asar = Join-Path $dest 'resources/app.asar'
@@ -26,8 +54,8 @@ function Assert-Data {
   if (!(Test-Path $sentinel) -or (Get-Content -LiteralPath $sentinel -Raw) -ne 'preserve-user-data') { throw 'User data was not preserved' }
 }
 function Install {
-  $p = Start-Process -FilePath $installer -ArgumentList "/S /allusers /D=$dest" -Wait -PassThru
-  if ($p.ExitCode -ne 0) { throw "Install exit $($p.ExitCode)" }
+  $exit = Invoke-Bounded $installer "/S /allusers /D=$dest" 'install/reinstall'
+  if ($exit -ne 0) { throw "Install exit $exit" }
   if (!(Test-Path $exe) -or !(Test-Path $uninstaller) -or !(Test-Path $asar)) { throw 'Missing installed payload' }
   if ((Get-FileHash $asar -Algorithm SHA256).Hash -ne $expected) { throw 'Installed ASAR differs from qualified source' }
   $machine = @(Entries $hklm)
@@ -36,37 +64,37 @@ function Install {
   $key = 'HKLM:\Software\' + $machine[0].PSChildName
   if ((Get-ItemProperty -LiteralPath $key -Name InstallLocation).InstallLocation -ne $dest) { throw 'Incorrect registered installation directory' }
   Assert-Data
-  Write-Host "INSTALL PASS: $dest; ASAR $expected; one machine registration"
+  Log "INSTALL PASS: $dest; ASAR $expected; one machine registration"
   return $key
 }
 function Uninstall {
-  $p = Start-Process -FilePath $uninstaller -ArgumentList '/S /allusers' -Wait -PassThru
-  if ($p.ExitCode -ne 0) { throw "Uninstall exit $($p.ExitCode)" }
+  $exit = Invoke-Uninstall $uninstaller $dest 'uninstall'
+  if ($exit -ne 0) { throw "Uninstall exit $exit" }
   if (Test-Path $dest) { throw 'Uninstaller left the installation directory behind' }
   if ((Entries $hklm).Count -ne 0 -or (Entries $hkcu).Count -ne 0) { throw 'Uninstaller left registration behind' }
   Assert-Data
-  Write-Host 'UNINSTALL PASS: files and registration gone; user data retained'
+  Log 'UNINSTALL PASS: files and registration gone; user data retained'
 }
 $key = Install
 # Reinstall exercises the stock old-version update/uninstall path.
 $key = Install
-Write-Host 'REINSTALL PASS'
+Log 'REINSTALL PASS'
 # A copy of an old uninstaller at a different directory must not redirect
 # removal to the registered installation. This copied binary is test-only.
 $staleDir = Join-Path $root 'Stale Copy'
 New-Item -ItemType Directory -Path $staleDir | Out-Null
 $staleExe = Join-Path $staleDir 'Uninstall One More Move.exe'
 Copy-Item -LiteralPath $uninstaller -Destination $staleExe
-$p = Start-Process -FilePath $staleExe -ArgumentList '/S /allusers' -Wait -PassThru
-if ($p.ExitCode -eq 0 -or !(Test-Path $exe) -or (Entries $hklm).Count -ne 1 -or (Get-FileHash $asar -Algorithm SHA256).Hash -ne $expected) { throw 'Stale copy redirected or falsely reported success' }
-Write-Host 'STALE UNINSTALLER PASS: different target refused'
+$exit = Invoke-Uninstall $staleExe $staleDir 'stale uninstaller'
+if ($exit -eq 0 -or !(Test-Path $exe) -or (Entries $hklm).Count -ne 1 -or (Get-FileHash $asar -Algorithm SHA256).Hash -ne $expected) { throw 'Stale copy redirected or falsely reported success' }
+Log 'STALE UNINSTALLER PASS: different target refused'
 # Simulate lost install-location metadata, not a real user's registry.
 Remove-ItemProperty -LiteralPath $key -Name InstallLocation
 try {
-  $p = Start-Process -FilePath $uninstaller -ArgumentList '/S /allusers' -Wait -PassThru
+  $exit = Invoke-Uninstall $uninstaller $dest 'missing registration'
   if (!(Test-Path $exe) -or !(Test-Path $asar) -or (Entries $hklm).Count -ne 1) { throw 'Unregistered uninstall mutated the installed copy' }
-  if ($p.ExitCode -eq 0) { throw 'Unregistered uninstall reported success' }
-  Write-Host 'MISSING REGISTRATION PASS: nonzero exit; payload and uninstall registration retained'
+  if ($exit -eq 0) { throw 'Unregistered uninstall reported success' }
+  Log 'MISSING REGISTRATION PASS: nonzero exit; payload and uninstall registration retained'
 } finally {
   New-ItemProperty -LiteralPath $key -Name InstallLocation -Value $dest -PropertyType String -Force | Out-Null
 }
@@ -76,8 +104,17 @@ if (Test-Path $key) { throw 'Internal installation registration still present' }
 New-Item -ItemType Directory -Path $dest | Out-Null
 Copy-Item -Path 'dist/desktop/win-unpacked/*' -Destination $dest -Recurse -Force
 $key = Install
-Write-Host 'ORPHAN REPAIR PASS: registered matching installed payload'
-Uninstall
+Log 'ORPHAN REPAIR PASS: registered matching installed payload'
+# Also exercise the ordinary installed uninstaller bootstrap, not just the
+# copied NSIS worker. Verify its actual effects after the launcher exits.
+$exit = Invoke-Bounded $uninstaller '/S /allusers' 'ordinary uninstall launcher'
+if ($exit -ne 0) { throw "Ordinary uninstall launcher exit $exit" }
+$deadline = (Get-Date).AddSeconds(90)
+while ((Test-Path $dest) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+if (Test-Path $dest) { throw 'Ordinary uninstaller did not remove payload' }
+if ((Entries $hklm).Count -ne 0 -or (Entries $hkcu).Count -ne 0) { throw 'Ordinary uninstall left registration' }
+Assert-Data
+Log 'ORDINARY UNINSTALL PASS'
 if (Test-Path $key) { throw 'Internal installation registration still present after repair' }
 # Conflicting registration from a legacy per-user installer must be refused.
 # Use only the product-specific GUID discovered from the disposable test install.
@@ -86,11 +123,11 @@ if (Test-Path $userKey) { throw 'Unexpected legacy key' }
 New-Item -Path $userKey -Force | Out-Null
 New-ItemProperty -LiteralPath $userKey -Name InstallLocation -Value (Join-Path $root 'Legacy Per User') -PropertyType String | Out-Null
 try {
-  $p = Start-Process -FilePath $installer -ArgumentList "/S /allusers /D=$dest" -Wait -PassThru
-  if ($p.ExitCode -eq 0 -or (Test-Path $dest) -or (Entries $hklm).Count -ne 0) { throw 'Conflicting scope was not refused' }
-  Write-Host 'LEGACY SCOPE PASS: refused without installing'
+  $exit = Invoke-Bounded $installer "/S /allusers /D=$dest" 'conflicting legacy scope'
+  if ($exit -eq 0 -or (Test-Path $dest) -or (Entries $hklm).Count -ne 0) { throw 'Conflicting scope was not refused' }
+  Log 'LEGACY SCOPE PASS: refused without installing'
 } finally {
   Remove-Item -LiteralPath $userKey
 }
 Assert-Data
-Write-Host 'LIFECYCLE PASS: install, reinstall, stale-uninstaller refusal, lost-registration guard, orphan repair, legacy scope refusal, uninstall and data preservation'
+Log 'LIFECYCLE PASS: install, reinstall, stale-uninstaller refusal, lost-registration guard, orphan repair, legacy scope refusal, uninstall and data preservation'

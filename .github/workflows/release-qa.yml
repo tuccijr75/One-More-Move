@@ -104,6 +104,7 @@ jobs:
           git diff --exit-code HEAD -- package.json package-lock.json app main.js
           if ($LASTEXITCODE -ne 0) { throw 'Production source changed' }
       - name: Qualify real Windows installer lifecycle
+        timeout-minutes: 8
         shell: pwsh
         run: |
           & scripts/check-lifecycle.ps1

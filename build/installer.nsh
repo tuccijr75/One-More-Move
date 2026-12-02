@@ -1,5 +1,18 @@
 ; Source-owned NSIS lifecycle guards for pinned electron-builder 26.18.0.
 ; Keep stock registry, shortcut, elevation and update behavior. One machine scope.
+ ; Match only the game executable, never the uninstaller's own process or a path
+; prefix. Refuse running games instead of force-closing them. 603 = not found.
+!macro customCheckAppRunning
+  nsProcess::_FindProcess /NOUNLOAD "${APP_EXECUTABLE_FILENAME}"
+  Pop $R8
+  nsProcess::_Unload
+  StrCmp $R8 "603" omm_game_closed
+  MessageBox MB_ICONSTOP|MB_OK "Close One More Move before installing or uninstalling. If it is already closed, the process check failed; retry." /SD IDOK
+  SetErrorLevel 1
+  Quit
+  omm_game_closed:
+!macroend
+
 !macro customInit
   ; Do not automatically migrate a legacy per-user registration using a different
   ; uninstaller. The owner must remove that copy first.
