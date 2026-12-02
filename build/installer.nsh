@@ -1,6 +1,12 @@
 ; Source-owned NSIS lifecycle guards for pinned electron-builder 26.18.0.
 ; Keep stock registry, shortcut, elevation and update behavior. One machine scope.
- ; Match only the game executable, never the uninstaller's own process or a path
+!macro customHeader
+  !ifndef BUILD_UNINSTALLER
+    Var ommPreviousDir
+  !endif
+!macroend
+
+; Match only the game executable, never the uninstaller's own process or a path
 ; prefix. Refuse running games instead of force-closing them. 603 = not found.
 !macro customCheckAppRunning
   nsProcess::_FindProcess /NOUNLOAD "${APP_EXECUTABLE_FILENAME}"
@@ -30,6 +36,10 @@
   SetErrorLevel 1
   Quit
   omm_install_scope_ok:
+  ; Capture before the old uninstaller can remove its registry entries.
+  ; Do not use stock function-local declarations before their definition.
+  ReadRegStr $ommPreviousDir HKLM "${INSTALL_REGISTRY_KEY}" InstallLocation
+  ClearErrors
   ; The stock .onInit sets OUTDIR to INSTDIR before resolving the registry.
   ; Release it now; installSection sets OUTDIR back after old-version removal.
   SetOutPath "$TEMP"
@@ -40,9 +50,9 @@
 !macro customUnInstallCheck
   IfErrors omm_old_remove_failed
   StrCmp $R0 "0" 0 omm_old_remove_failed
-  StrCmp $uninstallString "" omm_old_remove_ok
-  IfFileExists "$installationDir\${APP_EXECUTABLE_FILENAME}" omm_old_remove_failed
-  IfFileExists "$installationDir\resources\app.asar" omm_old_remove_failed
+  StrCmp $ommPreviousDir "" omm_old_remove_ok
+  IfFileExists "$ommPreviousDir\${APP_EXECUTABLE_FILENAME}" omm_old_remove_failed
+  IfFileExists "$ommPreviousDir\resources\app.asar" omm_old_remove_failed
   Goto omm_old_remove_ok
   omm_old_remove_failed:
   DetailPrint "Old-version removal failed (exit $R0)."
