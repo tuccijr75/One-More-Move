@@ -137,10 +137,11 @@ assert.equal(windowObject.__ommGetState().seed, 1234, "browser boot must create 
 
 // Isolate each boot to verify recovery without leaking globals between runs.
 const source = fs.readFileSync(require.resolve("../app/game.js"), "utf8");
-function bootWithStorage(raw, inaccessible = false) {
+function bootWithStorage(raw, inaccessible = false, audio = {}) {
   const backing = new Map([["one-more-move-memory-v2", raw]]);
   const browser = {
     ...windowObject,
+    ...audio,
     localStorage: {
       getItem(key) { if (inaccessible) throw new Error("Storage blocked"); return backing.get(key) ?? null; },
       setItem(key, value) { if (inaccessible) throw new Error("Storage blocked"); backing.set(key, value); },
@@ -241,9 +242,9 @@ function drawFrame() {
   arcs.length = fills.length = outlines.length = lines.length = 0;
   frame();
 }
-function effectFixture() {
+function effectFixture(audio = {}, raw = null) {
   now += 1000;
-  const fixture = bootWithStorage(null);
+  const fixture = bootWithStorage(raw, false, audio);
   const { state } = fixture;
   state.walls.clear();
   state.player = { x: 5, y: 5 };
@@ -391,4 +392,257 @@ function effectFixture() {
   drawFrame();
   assert.equal(arcs.length, 0, "new run clears previous effects");
 }
-console.log("One More Move browser smoke test passed.");
+// Record schedules, not perceived loudness. No device audio required for this fixture.
+function audioRecorder() {
+  const tones = [];
+  let constructed = 0;
+  class AudioContext {
+    constructor() { constructed++; this.state = "running"; this.destination = {}; }
+    get currentTime() { return now / 1000; }
+    createOscillator() {
+      const tone = { starts: [], stops: [], frequency: [], gain: [] };
+      tones.push(tone);
+      return { frequency: {
+        setValueAtTime: (v, time) => tone.frequency.push([v, time]),
+        exponentialRampToValueAtTime: (v, time) => tone.frequency.push([v, time]),
+      }, start: time => tone.starts.push(time), stop: time => tone.stops.push(time),
+      connect(volume) { tone.gain = volume.events; }, disconnect() {} };
+    }
+    createGain() {
+      const events = [];
+      const record = (v, time) => events.push([v, time]);
+      return { events, gain: { setValueAtTime: record, linearRampToValueAtTime: record, exponentialRampToValueAtTime: record }, connect() {}, disconnect() {} };
+    }
+  }
+  return { AudioContext, tones, constructed: () => constructed };
+}
+function testAudioFixture(raw = null) {
+  const recorder = audioRecorder();
+  return { ...effectFixture({ AudioContext: recorder.AudioContext }, raw), ...recorder };
+}
+function frequencies(tones) { return tones.map(tone => tone.frequency[0]?.[0]); }
+// Check the complete gain envelope, not only whether oscillators start.
+// These are schedule assertions; physical loudness is owner-verified.
+function assertSpecialEnvelope(tones, originalPeaks) {
+  assert.equal(tones.length, originalPeaks.length);
+  let summedPeak = 0;
+  for (let i = 0; i < tones.length; i++) {
+    const tone = tones[i];
+    const start = tone.starts[0], end = tone.stops[0], duration = end - start;
+    const level = 3 * Math.min(.12, originalPeaks[i] * 2.25);
+    const expected = [[0, start], [level, start + Math.min(.018, duration / 3)],
+      [level * .55, start + duration * .65], [.0001, end - .004], [0, end]];
+    assert.equal(tone.gain.length, expected.length, "special cue has a sustained body and short release");
+    for (let j = 0; j < expected.length; j++) {
+      assert.ok(Math.abs(tone.gain[j][0] - expected[j][0]) < 1e-9, "gain value");
+      assert.ok(Math.abs(tone.gain[j][1] - expected[j][1]) < 1e-9, "gain timestamp");
+      if (j) assert.ok(tone.gain[j][1] > tone.gain[j-1][1], "monotonic automation");
+    }
+    summedPeak += level;
+  }
+  assert.ok(summedPeak <= .9, "conservative summed peak headroom at master output");
+}
+function assertOrdinaryEnvelope(tone, peak) {
+  const start = tone.starts[0], end = tone.stops[0], duration = end - start;
+  const level = 3 * peak;
+  const expected = [[0, start], [level, start + Math.min(.008, duration / 3)],
+    [level * .55, start + duration * .65], [.0001, end - .004], [0, end]];
+  assert.equal(tone.gain.length, expected.length, "ordinary cue has an audible body");
+  for (let j = 0; j < expected.length; j++) {
+    assert.ok(Math.abs(tone.gain[j][0] - expected[j][0]) < 1e-9, "ordinary gain value");
+    assert.ok(Math.abs(tone.gain[j][1] - expected[j][1]) < 1e-9, "ordinary gain timestamp");
+    if (j) assert.ok(tone.gain[j][1] > tone.gain[j-1][1], "monotonic ordinary automation");
+  }
+}
+
+// Independently exercise the presentation-owned ordinary sound entry points.
+// All use the real scheduler with the recording AudioContext, not mock cues.
+{
+  const recorder = audioRecorder();
+  const originalAudio = windowObject.AudioContext;
+  windowObject.AudioContext = recorder.AudioContext;
+  try {
+    const presentation = vm.runInContext("OMMPresentation", context).createPresentation({
+      hasDOM: true, getState: () => null, getMuted: () => false, performanceNow: () => now,
+    });
+    presentation.playMoveSound();
+    now += 1000;
+    presentation.playEnemySound();
+    now += 1000;
+    presentation.playDeathSound();
+    assert.deepEqual(frequencies(recorder.tones), [480, 260, 180]);
+    [.06, .08, .1].forEach((peak, i) => assertOrdinaryEnvelope(recorder.tones[i], peak));
+    [ .12, .14, .22 ].forEach((duration, i) => {
+      const tone = recorder.tones[i];
+      assert.ok(Math.abs(tone.stops[0] - tone.starts[0] - duration) < 1e-9);
+    });
+    now += 1000;
+    presentation.playMoveSound();
+    presentation.playEnemySound();
+    const [move, enemy] = recorder.tones.slice(-2);
+    assert.equal(move.stops.length, 1, "immediate enemy reply does not cancel the move");
+    assert.ok(Math.abs(enemy.starts[0] - move.stops[0]) < 1e-9, "ordinary cues do not overlap");
+    assertOrdinaryEnvelope(move, .06);
+    assertOrdinaryEnvelope(enemy, .08);
+    presentation.playMoveSound();
+    assert.equal(enemy.stops.length, 2, "new input discards pending enemy reply");
+    presentation.playEnemySound();
+    const pending = recorder.tones.at(-1);
+    presentation.playDeathSound();
+    assert.equal(pending.stops.length, 2, "death cancels pending ordinary feedback");
+    assertOrdinaryEnvelope(recorder.tones.at(-1), .1);
+  } finally {
+    windowObject.AudioContext = originalAudio;
+  }
+}
+
+{
+  const { api, state, tones } = testAudioFixture();
+  assert.equal(api.__ommCommand("phase"), true);
+  assert.equal(tones.length, 0, "arming phase is silent");
+  assert.equal(api.__ommMove(1, 1), false);
+  assert.equal(tones.length, 0, "invalid movement is silent");
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.deepEqual(frequencies(tones), [340, 720], "phase motif suppresses ordinary/freeze ticks");
+  assert.equal(state.turns, 1);
+  assert.equal(state.inputLocked, false);
+  for (const tone of tones) {
+    assert.equal(tone.gain[0][0], 0);
+    assert.equal(tone.gain.at(-1)[0], 0);
+    assert.ok(Math.max(...tone.gain.map(([v]) => v)) <= .36);
+    assert.ok(tone.stops[0] - tone.starts[0] <= .31);
+  }
+  assertSpecialEnvelope(tones, [.045, .022]);
+  drawFrame(); drawFrame();
+  assert.equal(tones.length, 2, "render frames never replay sounds");
+  assert.equal(api.__ommCommand("restart"), true);
+  assert.ok(tones.every(tone => tone.stops.length === 2), "restart cancels pending voices");
+}
+{
+  const { api, state, tones } = testAudioFixture();
+  state.tokens.wall = 1;
+  state.walls.add("6,5");
+  assert.equal(api.__ommCommand("wall"), true);
+  assert.equal(tones.length, 0);
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.deepEqual(frequencies(tones), [230, 460]);
+  assertSpecialEnvelope(tones, [.055, .017]);
+}
+{
+  const { api, state, tones } = testAudioFixture();
+  state.tokens.diag = 1;
+  assert.equal(api.__ommMove(1, 1), true);
+  assert.deepEqual(frequencies(tones), [420]);
+  assertSpecialEnvelope(tones, [.034]);
+}
+{
+  const { api, tones } = testAudioFixture();
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.deepEqual(frequencies(tones), [480, 880, 1320], "actual skipped turn has icy chime");
+  assertOrdinaryEnvelope(tones[0], .06);
+  assertSpecialEnvelope(tones.slice(1), [.032, .012]);
+}
+{
+  const { api, state, tones } = testAudioFixture();
+  state.tokens.timeFreeze = 1;
+  assert.equal(api.__ommCommand("time-start"), true);
+  assert.equal(api.__ommCommand("time-start"), false);
+  assert.deepEqual(frequencies(tones), [660]);
+  drawFrame(); now += 400; drawFrame();
+  assert.equal(tones.length, 1, "time freeze is not a continuous tone");
+  assert.equal(api.__ommCommand("time-end"), true);
+  assert.equal(api.__ommCommand("time-end"), false);
+  assert.deepEqual(frequencies(tones), [660, 260]);
+  assertSpecialEnvelope(tones.slice(0, 1), [.045]);
+  assertSpecialEnvelope(tones.slice(1), [.036]);
+}
+{
+  const { api, state, tones } = testAudioFixture();
+  state.portal = { x: 6, y: 5 };
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.deepEqual(frequencies(tones), [480, 640, 960]);
+  assertOrdinaryEnvelope(tones[0], .06);
+  assertSpecialEnvelope(tones.slice(1), [.046, .015]);
+  assert.equal(state.turns, 0);
+}
+{
+  const { api, state, tones } = testAudioFixture();
+  state.stage = 14; state.portal = { x: 6, y: 5 };
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.equal(state.hasExtraLife, true);
+  assert.deepEqual(frequencies(tones), [480, 640, 960, 523.25, 659.25, 783.99]);
+  assert.ok(tones.slice(0, 3).every(tone => tone.stops.length === 2), "life takes priority over portal");
+  assertSpecialEnvelope(tones.slice(3), [.052, .045, .032]);
+}
+{
+  const { api, state, tones } = testAudioFixture();
+  state.hasExtraLife = true; state.enemies[0].x = 6; state.enemies[0].y = 5;
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.deepEqual(frequencies(tones), [980, 330, 660]);
+  assertSpecialEnvelope(tones, [.033, .047, .035]);
+  assert.equal(state.gameOver, false);
+}
+{
+  const { api, state, constructed, tones } = testAudioFixture(JSON.stringify({ muted: true }));
+  assert.equal(api.__ommCommand("phase"), true);
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.equal(state.turns, 1);
+  assert.equal(constructed(), 0);
+  assert.equal(tones.length, 0);
+}
+{
+  const { api, state } = effectFixture({ AudioContext: class {
+    constructor() { this.state = "running"; }
+    createOscillator() { throw Error("audio unavailable"); }
+  } });
+  assert.equal(api.__ommMove(1, 0), true, "audio failure cannot interrupt gameplay");
+  assert.equal(state.turns, 1);
+}
+// Suspended audio must not replay old gestures, even when the browser eventually unlocks.
+(async () => {
+  async function suspendedFixture() {
+    const recorder = audioRecorder();
+    let unlock;
+    let instance;
+    class Suspended extends recorder.AudioContext {
+      constructor() { super(); this.state = "suspended"; instance = this; }
+      resume() { return new Promise(resolve => { unlock = () => { this.state = "running"; resolve(); }; }); }
+    }
+    const fixture = effectFixture({ AudioContext: Suspended });
+    return { ...fixture, ...recorder, release() { unlock(); }, running() { instance.state = "running"; } };
+  }
+  {
+    const { api, tones, release } = await suspendedFixture();
+    assert.equal(api.__ommCommand("phase"), true);
+    assert.equal(api.__ommMove(1, 0), true);
+    assert.equal(tones.length, 0);
+    release(); await Promise.resolve(); await Promise.resolve();
+    assert.deepEqual(frequencies(tones), [340, 720], "fresh suspended cue plays once after unlock");
+  }
+  {
+    const { api, tones, release } = await suspendedFixture();
+    assert.equal(api.__ommCommand("phase"), true);
+    assert.equal(api.__ommMove(1, 0), true);
+    now += 121;
+    release(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(tones.length, 0, "stale cue is discarded");
+  }
+  {
+    const { api, tones, release } = await suspendedFixture();
+    assert.equal(api.__ommCommand("phase"), true);
+    assert.equal(api.__ommMove(1, 0), true);
+    assert.equal(api.__ommCommand("restart"), true);
+    release(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(tones.length, 0, "pending cue cannot leak across runs");
+  }
+  {
+    const { api, state, tones, release, running } = await suspendedFixture();
+    state.tokens.timeFreeze = 1;
+    assert.equal(api.__ommCommand("time-start"), true);
+    running();
+    assert.equal(api.__ommCommand("time-end"), true);
+    release(); await Promise.resolve(); await Promise.resolve();
+    assert.deepEqual(frequencies(tones), [260], "already audible release is not followed by stale activation");
+  }
+  console.log("One More Move browser smoke and audio event tests passed.");
+})().catch(error => { console.error(error); process.exitCode = 1; });

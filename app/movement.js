@@ -183,6 +183,7 @@ const OMMMovement = (() => {
       gameState.holdMovesLeft = 2;
       gameState.holdStepsUsed = 0;
       startGlobalCooldown(gameState);
+      emitEffect(gameState, "time-start", []);
       updateHud();
       return true;
     }
@@ -194,6 +195,7 @@ const OMMMovement = (() => {
       const used = gameState.holdStepsUsed;
       gameState.holdMovesLeft = 2;
       gameState.holdStepsUsed = 0;
+      if (!gameState.gameOver) emitEffect(gameState, "time-end", []);
       updateHud();
       if (used > 0 && !gameState.gameOver) queueTurn(gameState);
       return true;

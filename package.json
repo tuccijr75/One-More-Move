@@ -1,6 +1,6 @@
 {
   "name": "one-more-move",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "A tactical survival puzzle game where every move matters.",
   "author": "Michael Robertucci",
   "main": "main.js",
@@ -56,7 +56,11 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": true,
+      "allowElevation": true,
+      "deleteAppDataOnUninstall": false,
+      "include": "build/installer.nsh"
     },
     "win": {
       "target": "nsis",

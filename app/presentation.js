@@ -10,18 +10,46 @@ const OMMPresentation = (() => {
   const EFFECT_MS = Object.freeze({ phase: 420, wall: 380, diagonal: 240, freeze: 450, lifeEarned: 800, lifeUsed: 650, portal: 450 });
   const BLUE = "#76baff", CYAN = "#8cecff", GOLD = "#ffd36c", WHITE = "#ffffff";
   const MAX_EFFECTS = 24;
+  // Each voice: waveform, start/end Hz, start offset, duration, peak gain.
+  // Fixed, original synthesized motifs; no audio assets, RNG or gameplay timers.
+  const CUES = Object.freeze({
+    move:       { priority: 0, voices: [["triangle", 480, 480, 0, .12, .06]] },
+    enemy:      { priority: 0, voices: [["sine", 260, 200, 0, .14, .08]] },
+    death:      { priority: 6, voices: [["sawtooth", 180, 100, 0, .22, .1]] },
+    phase:      { priority: 3, voices: [["sine", 340, 720, 0, .22, .045], ["triangle", 720, 420, .08, .22, .022]] },
+    wall:       { priority: 3, voices: [["sine", 230, 155, 0, .25, .055], ["sine", 460, 310, .025, .17, .017]] },
+    diagonal:   { priority: 3, voices: [["triangle", 420, 760, 0, .15, .034]] },
+    freeze:     { priority: 2, voices: [["sine", 880, 880, 0, .22, .032], ["sine", 1320, 1320, .045, .205, .012]] },
+    "time-start": { priority: 2, voices: [["sine", 660, 260, 0, .3, .045]] },
+    "time-end":   { priority: 2, voices: [["sine", 260, 540, 0, .2, .036]] },
+    lifeEarned: { priority: 5, voices: [["sine", 523.25, 523.25, 0, .28, .052], ["sine", 659.25, 659.25, .12, .32, .045], ["triangle", 783.99, 783.99, .24, .36, .032]] },
+    lifeUsed:   { priority: 5, voices: [["triangle", 980, 300, 0, .10, .033], ["sine", 330, 440, .10, .25, .047], ["sine", 660, 660, .24, .26, .035]] },
+    portal:     { priority: 4, voices: [["sine", 640, 220, 0, .35, .046], ["triangle", 960, 480, 0, .22, .015]] },
+  });
+
+  // Raise the common output level after owner-confirmed low audibility.
+  // Only one motif is connected at a time. The conservative sum of all
+  // voice peaks in the loudest motif is .87075 at this master gain.
+  const MASTER_GAIN = 3;
+  const SPECIAL_GAIN = 2.25;
+  const SPECIAL_PEAK_CAP = .12;
 
   function createPresentation({ hasDOM, getState, getDifficulty, getTuning, getMuted, saveTuning, performanceNow, runCommand, attemptMove }) {
     let ui = null;
     let audioContext = null;
+    let activeCue = null;
+    let resumePending = false;
+    let pendingCue = null;
     let animationRunning = false;
     let effectRunId = null;
     let visualEffects = [];
     const motionPreference = hasDOM ? window.matchMedia?.("(prefers-reduced-motion: reduce)") : null;
 
     function emitEffect(gameState, kind, points, enemyIds = []) {
-      if (!hasDOM || getState() !== gameState || !Object.hasOwn(EFFECT_MS, kind)) return;
+      if (!hasDOM || getState() !== gameState || !Object.hasOwn(CUES, kind)) return;
       syncEffectRun(gameState);
+      playCue(kind);
+      if (!Object.hasOwn(EFFECT_MS, kind)) return;
       const now = performanceNow();
       visualEffects = visualEffects.filter(effect => now - effect.started < EFFECT_MS[effect.kind]);
       visualEffects.push({ kind, started: now, stage: gameState.stage,
@@ -33,6 +61,8 @@ const OMMPresentation = (() => {
       if (effectRunId !== gameState.runId) {
         effectRunId = gameState.runId;
         visualEffects = [];
+        pendingCue = null;
+        stopCue();
         if (!gameState.effects.statusUntil) ui?.status?.classList.add("hidden");
         if (!gameState.effects.stageBannerUntil) ui?.stageBanner?.classList.add("hidden");
       }
@@ -97,11 +127,14 @@ const OMMPresentation = (() => {
       ui.settingsSave?.addEventListener("click", persistSettingsFromUI);
       ui.settingsReset?.addEventListener("click", resetSettings);
       ui.canvas?.addEventListener("click", () => ui.canvas.focus());
+      window.addEventListener("pointerdown", ensureAudio, true);
+      window.addEventListener("pointerup", ensureAudio, true);
       window.addEventListener("keydown", handleKeyDown);
       window.addEventListener("keyup", handleKeyUp);
     }
 
     function handleKeyDown(event) {
+      ensureAudio(event);
       const key = event.key.toLowerCase();
       const blocked = ["arrowup", "arrowdown", "arrowleft", "arrowright", "w", "a", "s", "d", " ", "escape"];
       if (blocked.includes(key)) event.preventDefault();
@@ -497,32 +530,123 @@ const OMMPresentation = (() => {
       window.requestAnimationFrame(frame);
     }
 
-    function ensureAudio() {
-      if (!hasDOM || audioContext || getMuted()) return;
-      try {
-        audioContext = new (window.AudioContext || window.webkitAudioContext)();
-      } catch {
-        audioContext = null;
+    function stopCue() {
+      if (!activeCue) return;
+      const cue = activeCue;
+      activeCue = null;
+      for (const { oscillator, volume } of cue.nodes) {
+        try { oscillator.stop(); } catch {}
+        try { oscillator.disconnect(); volume.disconnect(); } catch {}
       }
     }
 
-    function playTone(frequency, duration, type, gain) {
-      ensureAudio();
-      if (!audioContext || getMuted()) return;
-      const oscillator = audioContext.createOscillator();
-      const volume = audioContext.createGain();
-      oscillator.type = type;
-      oscillator.frequency.value = frequency;
-      volume.gain.value = gain;
-      oscillator.connect(volume);
-      volume.connect(audioContext.destination);
-      oscillator.start();
-      oscillator.stop(audioContext.currentTime + duration);
+    function ensureAudio(event) {
+      if (!hasDOM || getMuted()) return null;
+      try {
+        if (!audioContext) {
+          const Audio = window.AudioContext || window.webkitAudioContext;
+          if (!Audio) return null;
+          audioContext = new Audio();
+        }
+        const locked = audioContext.state === "suspended" || audioContext.state === "interrupted";
+        // Touch pointerdown may precede browser activation. Retry at a trusted release
+        // or key gesture; the original pending resume handles the single queued cue.
+        if (locked && resumePending && event?.isTrusted && (event.type === "pointerup" || event.type === "keydown")) {
+          Promise.resolve(audioContext.resume()).catch(() => {});
+        }
+        if (locked && !resumePending) {
+          resumePending = true;
+          Promise.resolve(audioContext.resume()).then(() => {
+            resumePending = false;
+            const cue = pendingCue;
+            pendingCue = null;
+            // A locked browser may resume much later; never replay stale actions.
+            if (cue && getState() === cue.state && !getMuted() &&
+                performanceNow() - cue.requested <= 120 && audioContext.state === "running") {
+              playCue(cue.kind);
+            }
+          }).catch(() => { resumePending = false; pendingCue = null; });
+        }
+        return audioContext;
+      } catch {
+        resumePending = false;
+        pendingCue = null;
+        return null;
+      }
     }
 
-    function playMoveSound() { playTone(480, 0.05, "triangle", 0.06); }
-    function playEnemySound() { playTone(140, 0.08, "sine", 0.08); }
-    function playDeathSound() { playTone(80, 0.18, "sawtooth", 0.1); }
+    function playCue(kind) {
+      if (!hasDOM || getMuted() || !Object.hasOwn(CUES, kind)) return;
+      const ctx = ensureAudio();
+      if (!ctx) return;
+      const definition = CUES[kind];
+      if (ctx.state !== "running") {
+        const now = performanceNow();
+        if (resumePending && (!pendingCue || pendingCue.state !== getState() ||
+            now - pendingCue.requested > 120 || definition.priority >= CUES[pendingCue.kind].priority)) {
+          pendingCue = { kind, state: getState(), requested: now };
+        }
+        return;
+      }
+      // A newly accepted audible cue supersedes anything queued during suspension.
+      pendingCue = null;
+      try {
+        const now = ctx.currentTime;
+        // A single motif at a time: revival takes precedence over portal/movement,
+        // ordinary ticks never interrupt an ability, and no continuous freeze audio.
+        if (activeCue && now < activeCue.until && activeCue.priority > definition.priority) return;
+        // An immediate enemy response must not erase the player's tick.
+        // Schedule it after the current move, with no timers or gameplay delay.
+        // New moves, specials and death retain their existing preemption rules.
+        const followMove = kind === "enemy" && activeCue?.kind === "move" && now < activeCue.until;
+        let cue, base = now;
+        if (followMove) {
+          cue = activeCue;
+          base = cue.until;
+          cue.kind = "enemy";
+        } else {
+          stopCue();
+          cue = { kind, priority: definition.priority, until: now, nodes: [] };
+          activeCue = cue;
+        }
+        for (const [type, from, to, offset, duration, peak] of definition.voices) {
+          const start = base + offset, end = start + duration;
+          const oscillator = ctx.createOscillator();
+          const volume = ctx.createGain();
+          cue.nodes.push({ oscillator, volume });
+          oscillator.type = type;
+          oscillator.frequency.setValueAtTime(from, start);
+          oscillator.frequency.exponentialRampToValueAtTime(to, end);
+          volume.gain.setValueAtTime(0, start);
+          const special = definition.priority > 0 && kind !== "death";
+          const level = MASTER_GAIN * (special ? Math.min(SPECIAL_PEAK_CAP, peak * SPECIAL_GAIN) : peak);
+          const attack = special ? .018 : .008;
+          volume.gain.linearRampToValueAtTime(level, start + Math.min(attack, duration / 3));
+          // Give ordinary ticks an audible body too; preserve the existing
+          // special envelopes exactly. Both use a short smooth release.
+          volume.gain.linearRampToValueAtTime(level * .55, start + duration * .65);
+          volume.gain.exponentialRampToValueAtTime(.0001, end - .004);
+          volume.gain.linearRampToValueAtTime(0, end);
+          oscillator.connect(volume);
+          volume.connect(ctx.destination);
+          oscillator.onended = () => {
+            try { oscillator.disconnect(); volume.disconnect(); } catch {}
+            cue.nodes = cue.nodes.filter(node => node.oscillator !== oscillator);
+            if (activeCue === cue && !cue.nodes.length) activeCue = null;
+          };
+          oscillator.start(start);
+          oscillator.stop(end);
+          cue.until = Math.max(cue.until, end);
+        }
+      } catch {
+        // Presentation failures must never reject an otherwise legal game command.
+        stopCue();
+      }
+    }
+
+    function playMoveSound() { playCue("move"); }
+    function playEnemySound() { playCue("enemy"); }
+    function playDeathSound() { playCue("death"); }
 
     function focusCanvas() { ui.canvas?.focus(); }
 

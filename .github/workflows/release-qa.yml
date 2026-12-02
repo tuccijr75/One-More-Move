@@ -13,6 +13,8 @@ on:
       - 'scripts/build-web.js'
       - 'scripts/check-release-audit.js'
       - 'scripts/check-desktop-payload.js'
+      - 'scripts/check-lifecycle.ps1'
+      - 'build/installer.nsh'
       - '.github/workflows/release-qa.yml'
 
 permissions:
@@ -97,10 +99,15 @@ jobs:
           $entries | Set-Content dist/release-isolation/asar-files.txt
           Get-FileHash -Algorithm SHA256 $asar | ConvertTo-Json | Set-Content dist/release-isolation/asar-hash.json
           $installers = @(Get-ChildItem dist/desktop -Filter *.exe -File)
-          if ($installers.Count -ne 1 -or $installers[0].Name -ne 'One More Move Setup 2.0.0.exe') { throw 'Unexpected installer identity' }
+          if ($installers.Count -ne 1 -or $installers[0].Name -ne 'One More Move Setup 2.0.1.exe') { throw 'Unexpected installer identity' }
           $installers | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([IO.Path]::GetFileName($_.Path))" } | Set-Content dist/desktop/SHA256SUMS.txt
           git diff --exit-code HEAD -- package.json package-lock.json app main.js
           if ($LASTEXITCODE -ne 0) { throw 'Production source changed' }
+      - name: Qualify real Windows installer lifecycle
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          & scripts/check-lifecycle.ps1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -109,7 +116,7 @@ jobs:
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
-          name: one-more-move-windows-2.0.0
+          name: one-more-move-windows-2.0.1
           path: |
             dist/desktop/*.exe
             dist/desktop/SHA256SUMS.txt
