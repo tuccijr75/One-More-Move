@@ -10,7 +10,9 @@ for (const severity of ["info", "low", "moderate", "high", "critical", "total"])
 assert.deepEqual(audit.vulnerabilities, {}, "SEC-01 requires a clean full audit");
 const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
 const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
-assert.equal(lock.version, "2.0.0");
+assert.equal(pkg.version, "2.0.1");
+assert.equal(lock.version, pkg.version);
+assert.equal(lock.packages[""].version, pkg.version);
 assert.deepEqual(pkg.overrides, {"tar@^7": "8.0.4", "minimatch@>=7 <11.0.8": "11.0.10"});
 assert.deepEqual(lock.packages[""].devDependencies, {electron: "45.5.0", "electron-builder": "26.18.0"});
 assert.equal(lock.packages["node_modules/tar"].version, "8.0.4");

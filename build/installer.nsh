@@ -1,0 +1,53 @@
+; Source-owned NSIS lifecycle guards for pinned electron-builder 26.18.0.
+; Keep stock registry, shortcut, elevation and update behavior. One machine scope.
+!macro customInit
+  ; Do not automatically migrate a legacy per-user registration using a different
+  ; uninstaller. The owner must remove that copy first.
+  ReadRegStr $R8 HKCU "${INSTALL_REGISTRY_KEY}" InstallLocation
+  StrCmp $R8 "" omm_install_scope_ok
+  MessageBox MB_ICONSTOP|MB_OK "A per-user One More Move installation is registered. Remove it first, then run this all-users installer. Saved scores are not removed by this installer." /SD IDOK
+  SetErrorLevel 1
+  Quit
+  omm_install_scope_ok:
+!macroend
+
+!macro customUnInit
+  ; initMultiUser may otherwise fall back to Program Files after a lost key.
+  ReadRegStr $R8 HKLM "${INSTALL_REGISTRY_KEY}" InstallLocation
+  StrCmp $R8 "" omm_uninstall_invalid
+  StrCmp $R8 $INSTDIR 0 omm_uninstall_invalid
+  IfFileExists "$INSTDIR\${APP_EXECUTABLE_FILENAME}" 0 omm_uninstall_invalid
+  IfFileExists "$INSTDIR\resources\app.asar" omm_uninstall_valid omm_uninstall_invalid
+  omm_uninstall_invalid:
+  MessageBox MB_ICONSTOP|MB_OK "One More Move cannot verify its registered installation. Repair using the matching installer and directory before uninstalling. No files have been removed." /SD IDOK
+  SetErrorLevel 1
+  Quit
+  omm_uninstall_valid:
+!macroend
+
+; Preserve the stock update staging/rollback procedure. Unlike the stock
+; final RMDir, require actual directory removal BEFORE registry/shortcut cleanup.
+!macro customRemoveFiles
+  ${if} ${isUpdated}
+    CreateDirectory "$PLUGINSDIR\old-install"
+    Push ""
+    Call un.atomicRMDir
+    Pop $R0
+    ${if} $R0 != 0
+      DetailPrint "File is busy, aborting: $R0"
+      Push ""
+      Call un.restoreFiles
+      Pop $R0
+      SetErrorLevel 1
+      Abort "One More Move is busy. Close the game and retry."
+    ${endif}
+  ${endif}
+  SetOutPath $TEMP
+  ClearErrors
+  RMDir /r "$INSTDIR"
+  IfFileExists "$INSTDIR\*.*" 0 omm_files_removed
+  DetailPrint "Removal incomplete: $INSTDIR"
+  SetErrorLevel 1
+  Abort "One More Move could not remove its installation directory. Registration has been retained; close the game and retry."
+  omm_files_removed:
+!macroend

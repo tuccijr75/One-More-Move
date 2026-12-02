@@ -39,6 +39,10 @@ jobs:
         run: |
           node scripts/check-desktop-payload.js dist/desktop/win-unpacked/resources/app.asar
           if ($LASTEXITCODE -ne 0) { throw 'ASAR source parity failed' }
+      - name: Qualify real Windows installer lifecycle
+        shell: pwsh
+        run: |
+          & scripts/check-lifecycle.ps1
       - name: Record installer hashes
         shell: pwsh
         run: |
