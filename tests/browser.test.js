@@ -443,11 +443,16 @@ function assertSpecialEnvelope(tones, originalPeaks) {
   assert.ok(summedPeak <= .9, "conservative summed peak headroom at master output");
 }
 function assertOrdinaryEnvelope(tone, peak) {
-  assert.equal(tone.gain.length, 4, "ordinary cue envelope unchanged");
-  assert.ok(Math.abs(tone.gain[1][0] - 3 * peak) < 1e-9, "ordinary cue is amplified threefold");
-  assert.equal(tone.gain[2][0], .0001);
-  assert.equal(tone.gain[0][0], 0);
-  assert.equal(tone.gain.at(-1)[0], 0);
+  const start = tone.starts[0], end = tone.stops[0], duration = end - start;
+  const level = 3 * peak;
+  const expected = [[0, start], [level, start + Math.min(.008, duration / 3)],
+    [level * .55, start + duration * .65], [.0001, end - .004], [0, end]];
+  assert.equal(tone.gain.length, expected.length, "ordinary cue has an audible body");
+  for (let j = 0; j < expected.length; j++) {
+    assert.ok(Math.abs(tone.gain[j][0] - expected[j][0]) < 1e-9, "ordinary gain value");
+    assert.ok(Math.abs(tone.gain[j][1] - expected[j][1]) < 1e-9, "ordinary gain timestamp");
+    if (j) assert.ok(tone.gain[j][1] > tone.gain[j-1][1], "monotonic ordinary automation");
+  }
 }
 
 // Independently exercise the presentation-owned ordinary sound entry points.
@@ -465,12 +470,27 @@ function assertOrdinaryEnvelope(tone, peak) {
     presentation.playEnemySound();
     now += 1000;
     presentation.playDeathSound();
-    assert.deepEqual(frequencies(recorder.tones), [480, 140, 80]);
+    assert.deepEqual(frequencies(recorder.tones), [480, 260, 180]);
     [.06, .08, .1].forEach((peak, i) => assertOrdinaryEnvelope(recorder.tones[i], peak));
-    [ .05, .08, .18 ].forEach((duration, i) => {
+    [ .12, .14, .22 ].forEach((duration, i) => {
       const tone = recorder.tones[i];
       assert.ok(Math.abs(tone.stops[0] - tone.starts[0] - duration) < 1e-9);
     });
+    now += 1000;
+    presentation.playMoveSound();
+    presentation.playEnemySound();
+    const [move, enemy] = recorder.tones.slice(-2);
+    assert.equal(move.stops.length, 1, "immediate enemy reply does not cancel the move");
+    assert.ok(Math.abs(enemy.starts[0] - move.stops[0]) < 1e-9, "ordinary cues do not overlap");
+    assertOrdinaryEnvelope(move, .06);
+    assertOrdinaryEnvelope(enemy, .08);
+    presentation.playMoveSound();
+    assert.equal(enemy.stops.length, 2, "new input discards pending enemy reply");
+    presentation.playEnemySound();
+    const pending = recorder.tones.at(-1);
+    presentation.playDeathSound();
+    assert.equal(pending.stops.length, 2, "death cancels pending ordinary feedback");
+    assertOrdinaryEnvelope(recorder.tones.at(-1), .1);
   } finally {
     windowObject.AudioContext = originalAudio;
   }

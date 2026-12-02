@@ -13,9 +13,9 @@ const OMMPresentation = (() => {
   // Each voice: waveform, start/end Hz, start offset, duration, peak gain.
   // Fixed, original synthesized motifs; no audio assets, RNG or gameplay timers.
   const CUES = Object.freeze({
-    move:       { priority: 0, voices: [["triangle", 480, 480, 0, .05, .06]] },
-    enemy:      { priority: 0, voices: [["sine", 140, 140, 0, .08, .08]] },
-    death:      { priority: 6, voices: [["sawtooth", 80, 80, 0, .18, .1]] },
+    move:       { priority: 0, voices: [["triangle", 480, 480, 0, .12, .06]] },
+    enemy:      { priority: 0, voices: [["sine", 260, 200, 0, .14, .08]] },
+    death:      { priority: 6, voices: [["sawtooth", 180, 100, 0, .22, .1]] },
     phase:      { priority: 3, voices: [["sine", 340, 720, 0, .22, .045], ["triangle", 720, 420, .08, .22, .022]] },
     wall:       { priority: 3, voices: [["sine", 230, 155, 0, .25, .055], ["sine", 460, 310, .025, .17, .017]] },
     diagonal:   { priority: 3, voices: [["triangle", 420, 760, 0, .15, .034]] },
@@ -595,11 +595,22 @@ const OMMPresentation = (() => {
         // A single motif at a time: revival takes precedence over portal/movement,
         // ordinary ticks never interrupt an ability, and no continuous freeze audio.
         if (activeCue && now < activeCue.until && activeCue.priority > definition.priority) return;
-        stopCue();
-        const cue = { priority: definition.priority, until: now, nodes: [] };
-        activeCue = cue;
+        // An immediate enemy response must not erase the player's tick.
+        // Schedule it after the current move, with no timers or gameplay delay.
+        // New moves, specials and death retain their existing preemption rules.
+        const followMove = kind === "enemy" && activeCue?.kind === "move" && now < activeCue.until;
+        let cue, base = now;
+        if (followMove) {
+          cue = activeCue;
+          base = cue.until;
+          cue.kind = "enemy";
+        } else {
+          stopCue();
+          cue = { kind, priority: definition.priority, until: now, nodes: [] };
+          activeCue = cue;
+        }
         for (const [type, from, to, offset, duration, peak] of definition.voices) {
-          const start = now + offset, end = start + duration;
+          const start = base + offset, end = start + duration;
           const oscillator = ctx.createOscillator();
           const volume = ctx.createGain();
           cue.nodes.push({ oscillator, volume });
@@ -609,11 +620,11 @@ const OMMPresentation = (() => {
           volume.gain.setValueAtTime(0, start);
           const special = definition.priority > 0 && kind !== "death";
           const level = MASTER_GAIN * (special ? Math.min(SPECIAL_PEAK_CAP, peak * SPECIAL_GAIN) : peak);
-          volume.gain.linearRampToValueAtTime(level, start + Math.min(.018, duration / 3));
-          // The previous full-length exponential decay lost most of its
-          // audible energy in the first few milliseconds. Retain a gentle
-          // body before the short final decay, only for special motifs.
-          if (special) volume.gain.linearRampToValueAtTime(level * .55, start + duration * .65);
+          const attack = special ? .018 : .008;
+          volume.gain.linearRampToValueAtTime(level, start + Math.min(attack, duration / 3));
+          // Give ordinary ticks an audible body too; preserve the existing
+          // special envelopes exactly. Both use a short smooth release.
+          volume.gain.linearRampToValueAtTime(level * .55, start + duration * .65);
           volume.gain.exponentialRampToValueAtTime(.0001, end - .004);
           volume.gain.linearRampToValueAtTime(0, end);
           oscillator.connect(volume);
