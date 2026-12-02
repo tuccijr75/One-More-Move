@@ -5,13 +5,38 @@ const OMMPresentation = (() => {
   const grid = typeof module !== "undefined" && module.exports ? require("./grid.js") : OMMGrid;
   const config = typeof module !== "undefined" && module.exports ? require("./config.js") : OMMConfig;
   const { manhattan } = grid;
-  const { SETTINGS_VERSION, DEFAULT_TUNING, getEffectiveConfig } = config;
+  const { SETTINGS_VERSION, DEFAULT_TUNING, isCustomTuning, difficultyLabel, getEffectiveConfig } = config;
   const CELL_SIZE = 60;
+  const EFFECT_MS = Object.freeze({ phase: 420, wall: 380, diagonal: 240, freeze: 450, lifeEarned: 800, lifeUsed: 650, portal: 450 });
+  const BLUE = "#76baff", CYAN = "#8cecff", GOLD = "#ffd36c", WHITE = "#ffffff";
+  const MAX_EFFECTS = 24;
 
   function createPresentation({ hasDOM, getState, getDifficulty, getTuning, getMuted, saveTuning, performanceNow, runCommand, attemptMove }) {
     let ui = null;
     let audioContext = null;
     let animationRunning = false;
+    let effectRunId = null;
+    let visualEffects = [];
+    const motionPreference = hasDOM ? window.matchMedia?.("(prefers-reduced-motion: reduce)") : null;
+
+    function emitEffect(gameState, kind, points, enemyIds = []) {
+      if (!hasDOM || getState() !== gameState || !Object.hasOwn(EFFECT_MS, kind)) return;
+      syncEffectRun(gameState);
+      const now = performanceNow();
+      visualEffects = visualEffects.filter(effect => now - effect.started < EFFECT_MS[effect.kind]);
+      visualEffects.push({ kind, started: now, stage: gameState.stage,
+        points: points.map(({ x, y }) => ({ x, y })), enemyIds: [...enemyIds] });
+      if (visualEffects.length > MAX_EFFECTS) visualEffects.shift();
+    }
+
+    function syncEffectRun(gameState) {
+      if (effectRunId !== gameState.runId) {
+        effectRunId = gameState.runId;
+        visualEffects = [];
+        if (!gameState.effects.statusUntil) ui?.status?.classList.add("hidden");
+        if (!gameState.effects.stageBannerUntil) ui?.stageBanner?.classList.add("hidden");
+      }
+    }
 
     function cacheUI() {
       ui = {
@@ -126,7 +151,7 @@ const OMMPresentation = (() => {
       controls.ramp.value = controls.rampNum.value = tuning.rampSpeed;
       controls.escape.value = controls.escapeNum.value = tuning.escapePenalty;
       controls.gap.value = controls.gapNum.value = tuning.gapFillBonus;
-      if (ui.settingsProfile) ui.settingsProfile.textContent = difficulty.toUpperCase();
+      if (ui.settingsProfile) ui.settingsProfile.textContent = difficultyLabel(difficulty, tuning);
       ui.settings.classList.remove("hidden");
       ui.settings.setAttribute("aria-hidden", "false");
     }
@@ -152,18 +177,17 @@ const OMMPresentation = (() => {
     }
 
     function resetSettings() {
-      saveTuning({ ...DEFAULT_TUNING });
-      openSettings();
+      if (saveTuning({ ...DEFAULT_TUNING })) openSettings();
+      else closeSettings();
     }
 
     function updateHud() {
       const state = getState();
-      const difficulty = getDifficulty();
       if (!ui || !state) return;
       ui.turns.textContent = String(state.turns);
-      ui.best.textContent = String(state.best);
+      ui.best.textContent = isCustomTuning(state.tuning) ? "—" : String(state.best);
       ui.stage.textContent = String(state.stage);
-      ui.difficulty.textContent = difficulty.toUpperCase();
+      ui.difficulty.textContent = difficultyLabel(state.difficulty, state.tuning);
       ui.seed.textContent = `Seed ${state.seed}`;
       ui.mode.textContent = String(state.seedMode).toUpperCase();
       if (ui.focus) {
@@ -199,7 +223,7 @@ const OMMPresentation = (() => {
       ui.finalTurns.textContent = `Turns Survived: ${state.turns}`;
       ui.deathCause.textContent = cause;
       ui.finalSeed.textContent = `Seed: ${state.seed}`;
-      ui.finalMode.textContent = `Mode: ${state.seedMode}`;
+      ui.finalMode.textContent = `Mode: ${state.seedMode}${isCustomTuning(state.tuning) ? " · CUSTOM (UNRANKED)" : ""}`;
       ui.overlay.classList.remove("hidden");
     }
 
@@ -207,17 +231,178 @@ const OMMPresentation = (() => {
       ui?.overlay?.classList.add("hidden");
     }
 
-    function drawTile(x, y, color) {
-      const padding = 4;
+    function drawTile(x, y, color, padding = 4) {
       ui.ctx.fillStyle = color;
       ui.ctx.fillRect(x * CELL_SIZE + padding, y * CELL_SIZE + padding, CELL_SIZE - padding * 2, CELL_SIZE - padding * 2);
       ui.ctx.strokeStyle = "rgba(255,255,255,0.10)";
       ui.ctx.strokeRect(x * CELL_SIZE + padding + 0.5, y * CELL_SIZE + padding + 0.5, CELL_SIZE - padding * 2 - 1, CELL_SIZE - padding * 2 - 1);
     }
 
+    function ring(point, radius, color, alpha, width = 2) {
+      const ctx = ui.ctx;
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      ctx.arc((point.x + 0.5) * CELL_SIZE, (point.y + 0.5) * CELL_SIZE, radius, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    function trail(from, to, color, alpha, width) {
+      const ctx = ui.ctx;
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = width;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo((from.x + 0.5) * CELL_SIZE, (from.y + 0.5) * CELL_SIZE);
+      ctx.lineTo((to.x + 0.5) * CELL_SIZE, (to.y + 0.5) * CELL_SIZE);
+      ctx.stroke();
+    }
+
+    function outline(point, color, alpha, width = 2) {
+      const ctx = ui.ctx;
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = alpha;
+      ctx.lineWidth = width;
+      ctx.strokeRect(point.x * CELL_SIZE + 2, point.y * CELL_SIZE + 2, CELL_SIZE - 4, CELL_SIZE - 4);
+    }
+
+    // A single smooth dip and recovery, with a nonzero visibility floor.
+    function phaseOpacity(effect, now, reduced) {
+      const t = Math.max(0, Math.min(1, (now - effect.started) / EFFECT_MS[effect.kind]));
+      return reduced ? 0.72 : 1 - 0.52 * Math.sin(Math.PI * t);
+    }
+
+    function renderEffects(state, now, reduced, underlay) {
+      const ctx = ui.ctx;
+      for (const effect of visualEffects) {
+        const progress = Math.max(0, (now - effect.started) / EFFECT_MS[effect.kind]);
+        const t = reduced ? 0.4 : progress;
+        const fade = reduced ? 0.82 : 1 - progress * progress;
+        const pathEffect = effect.kind === "phase" || effect.kind === "diagonal";
+        if (underlay !== pathEffect) continue;
+        const [from, to] = effect.points;
+        ctx.save();
+        switch (effect.kind) {
+          case "phase": {
+            const end = effect.points[2];
+            ctx.shadowColor = BLUE;
+            ctx.shadowBlur = reduced ? 0 : 7;
+            trail(from, end, BLUE, 0.23 * fade, 13);
+            trail(from, end, BLUE, 0.85 * fade, 4);
+            for (const [index, point] of effect.points.slice(0, -1).entries()) {
+              ctx.fillStyle = BLUE;
+              ctx.globalAlpha = (0.28 + index * 0.10) * fade;
+              ctx.fillRect(point.x * CELL_SIZE + 8, point.y * CELL_SIZE + 8, CELL_SIZE - 16, CELL_SIZE - 16);
+              outline(point, BLUE, 0.58 * fade);
+            }
+            // A small traveling highlight, never a second apparent player tile.
+            if (!reduced) {
+              const position = { x: from.x + (end.x - from.x) * t, y: from.y + (end.y - from.y) * t };
+              ring(position, 8, BLUE, 0.8 * fade, 2);
+            }
+            break;
+          }
+          case "wall":
+            // Keep the ripple inside the wall tile, leaving nearby routes unobscured.
+            ctx.shadowColor = BLUE;
+            ctx.shadowBlur = reduced ? 0 : 5;
+            outline(from, BLUE, 0.88 * fade, 2);
+            ring(from, 10 + 16 * t, BLUE, fade, 3);
+            ring(from, 5 + 13 * t, BLUE, 0.62 * fade, 2);
+            break;
+          case "diagonal":
+            ctx.shadowColor = BLUE;
+            ctx.shadowBlur = reduced ? 0 : 6;
+            trail(from, to, BLUE, 0.27 * fade, 10);
+            trail(from, to, BLUE, 0.95 * fade, 3);
+            break;
+          case "freeze":
+            if (effect.stage === state.stage) {
+              for (const enemy of state.enemies) {
+                if (!effect.enemyIds.includes(enemy.id)) continue;
+                ctx.shadowColor = CYAN;
+                ctx.shadowBlur = reduced ? 0 : 6;
+                outline(enemy, CYAN, 0.92 * fade, 3);
+                ctx.shadowBlur = 0;
+                ctx.globalAlpha = 0.18 * fade;
+                ctx.strokeStyle = CYAN;
+                ctx.lineWidth = 1;
+                ctx.strokeRect(enemy.x * CELL_SIZE + 8, enemy.y * CELL_SIZE + 8, CELL_SIZE - 16, CELL_SIZE - 16);
+              }
+            }
+            break;
+          case "lifeEarned":
+            ctx.shadowColor = GOLD;
+            ctx.shadowBlur = reduced ? 0 : 8;
+            ring(from, 30 + 34 * t, GOLD, fade, 3.5);
+            ring(from, 27 + 18 * t, GOLD, 0.7 * fade, 2.5);
+            outline(from, GOLD, 0.8 * fade, 2);
+            break;
+          case "lifeUsed":
+            // Fracture at the lethal position; restoration at the actual safe destination.
+            if (reduced || t < 0.6) {
+              ctx.strokeStyle = GOLD;
+              ctx.globalAlpha = reduced ? 0.75 : 1 - t / 0.6;
+              ctx.lineWidth = 3;
+              ctx.shadowColor = GOLD;
+              ctx.shadowBlur = reduced ? 0 : 6;
+              for (let i = 0; i < 6; i++) {
+                const start = i * Math.PI / 3 + t * 0.2;
+                ctx.beginPath();
+                ctx.arc((from.x + 0.5) * CELL_SIZE, (from.y + 0.5) * CELL_SIZE, 27 + 12 * t, start, start + 0.65);
+                ctx.stroke();
+              }
+            }
+            if (reduced || t >= 0.25) {
+              ctx.shadowColor = GOLD;
+              ctx.shadowBlur = reduced ? 0 : 8;
+              ring(to, 28 + 24 * t, GOLD, fade, 3.5);
+              outline(to, GOLD, 0.8 * fade, 2);
+            }
+            break;
+          case "portal":
+            ctx.shadowColor = WHITE;
+            ctx.shadowBlur = reduced ? 0 : 6;
+            ring(from, 46 - 32 * t, WHITE, 0.95 * fade, 3);
+            ring(from, 34 - 22 * t, WHITE, 0.55 * fade, 2);
+            break;
+        }
+        ctx.restore();
+      }
+      if (!underlay && state.holdSpace && !state.gameOver) {
+        ctx.save();
+        ctx.strokeStyle = CYAN;
+        ctx.globalAlpha = 0.27;
+        ctx.lineWidth = 3;
+        ctx.strokeRect(2, 2, ui.canvas.width - 4, ui.canvas.height - 4);
+        ctx.shadowColor = CYAN;
+        ctx.shadowBlur = reduced ? 0 : 9;
+        outline(state.player, CYAN, reduced ? 0.9 : 0.78 + 0.18 * Math.sin(now * 0.009), 3.5);
+        ctx.restore();
+      }
+    }
+
     function render() {
       const state = getState();
       if (!ui?.ctx || !state) return;
+      syncEffectRun(state);
+      const now = performanceNow();
+      const reduced = motionPreference?.matches === true;
+      const timeFrozen = state.holdSpace && !state.gameOver;
+      visualEffects = visualEffects.filter(effect => now - effect.started < EFFECT_MS[effect.kind]);
+      const stageEffects = visualEffects.filter(effect => effect.stage === state.stage);
+      const wallPhases = new Map();
+      const enemyPhases = new Map();
+      for (const effect of stageEffects) {
+        if (effect.kind === "wall") {
+          const { x, y } = effect.points[0];
+          wallPhases.set(`${x},${y}`, phaseOpacity(effect, now, reduced));
+        } else if (effect.kind === "phase") {
+          for (const id of effect.enemyIds) enemyPhases.set(id, phaseOpacity(effect, now, reduced));
+        }
+      }
       const ctx = ui.ctx;
       ctx.clearRect(0, 0, ui.canvas.width, ui.canvas.height);
       ctx.fillStyle = "#000";
@@ -225,7 +410,15 @@ const OMMPresentation = (() => {
 
       for (const key of state.walls) {
         const [x, y] = key.split(",").map(Number);
+        const opacity = wallPhases.get(key);
+        if (opacity !== undefined) ctx.save();
+        if (opacity !== undefined) ctx.globalAlpha = opacity;
         drawTile(x, y, "#5a5a5a");
+        if (opacity !== undefined) {
+          ctx.globalAlpha = 1;
+          outline({ x, y }, BLUE, 0.8, 2);
+          ctx.restore();
+        }
       }
 
       if (state.portal) {
@@ -246,21 +439,34 @@ const OMMPresentation = (() => {
         }
       }
 
+      // Movement trails are beneath live entities, never over their tactical markers.
+      renderEffects(state, now, reduced, true);
+
       state.enemies.forEach((enemy) => {
         ctx.save();
-        const pulse = (Math.sin(performanceNow() * 0.008 + enemy.phase) + 1) / 2;
-        ctx.globalAlpha = enemy.stunned > 0 ? 0.55 : 1;
-        ctx.shadowColor = "rgba(255,80,80,0.75)";
+        const pulse = reduced ? 0.5 : (Math.sin(now * 0.008 + enemy.phase) + 1) / 2;
+        const phaseAlpha = enemyPhases.get(enemy.id);
+        ctx.globalAlpha = phaseAlpha ?? (enemy.stunned > 0 ? 0.55 : 1);
+        ctx.shadowColor = timeFrozen ? "rgba(165,92,92,0.6)" : "rgba(255,80,80,0.75)";
         ctx.shadowBlur = 4 + pulse * 12;
-        drawTile(enemy.x, enemy.y, enemy.stunned > 0 ? "#6aaeff" : "#c43636");
+        drawTile(enemy.x, enemy.y, enemy.stunned > 0 ? "#6aaeff" : timeFrozen ? "#a45a5a" : "#c43636");
+        if (phaseAlpha !== undefined) {
+          ctx.shadowColor = BLUE;
+          ctx.shadowBlur = reduced ? 0 : 5;
+          outline(enemy, BLUE, 0.92, 3);
+        }
         ctx.restore();
       });
 
       ctx.save();
       ctx.shadowColor = "rgba(74,168,255,0.85)";
       ctx.shadowBlur = 12;
-      drawTile(state.player.x, state.player.y, "#3a7bd5");
+      // Leave a visible wall rim around the player while the traversed tile phases.
+      const phasedWallOccupied = wallPhases.has(`${state.player.x},${state.player.y}`);
+      drawTile(state.player.x, state.player.y, "#3a7bd5", phasedWallOccupied ? 11 : 4);
       ctx.restore();
+
+      renderEffects(state, now, reduced, false);
 
       if (state.effects.freezeUntil > performanceNow() && state.effects.killer) {
         ctx.fillStyle = "rgba(255,107,107,0.75)";
@@ -320,7 +526,7 @@ const OMMPresentation = (() => {
 
     function focusCanvas() { ui.canvas?.focus(); }
 
-    return Object.freeze({ cacheUI, bindUI, openSettings, updateHud, setStatus, showStageBanner, showOverlay, hideOverlay, render, startAnimationLoop, playMoveSound, playEnemySound, playDeathSound, focusCanvas });
+    return Object.freeze({ cacheUI, bindUI, openSettings, updateHud, emitEffect, setStatus, showStageBanner, showOverlay, hideOverlay, render, startAnimationLoop, playMoveSound, playEnemySound, playDeathSound, focusCanvas });
   }
 
   return Object.freeze({ createPresentation });

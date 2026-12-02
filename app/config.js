@@ -81,6 +81,15 @@ const OMMConfig = (() => {
     return Math.max(min, Math.min(max, numeric));
   }
 
+  // Classify validated, effective tuning without changing the AI profile.
+  function isCustomTuning(tuning) {
+    return Object.keys(DEFAULT_TUNING).some((key) => tuning[key] !== DEFAULT_TUNING[key]);
+  }
+
+  function difficultyLabel(difficulty, tuning) {
+    return isCustomTuning(tuning) ? "CUSTOM" : difficulty.toUpperCase();
+  }
+
   function getEffectiveConfig(selectedDifficulty, stage, selectedTuning) {
     const base = isDifficulty(selectedDifficulty) ? BASE_DIFFICULTY_CONFIG[selectedDifficulty] : BASE_DIFFICULTY_CONFIG.standard;
     const level = Math.max(1, stage || 1);
@@ -97,7 +106,7 @@ const OMMConfig = (() => {
     });
   }
 
-  return Object.freeze({ SETTINGS_VERSION, WALL_MAX, WALL_ADD_EVERY_STAGES, GLOBAL_COOLDOWN_MS, DEFAULT_TUNING, BASE_DIFFICULTY_CONFIG, isDifficulty, sanitizeTuning, getEffectiveConfig });
+  return Object.freeze({ SETTINGS_VERSION, WALL_MAX, WALL_ADD_EVERY_STAGES, GLOBAL_COOLDOWN_MS, DEFAULT_TUNING, BASE_DIFFICULTY_CONFIG, isDifficulty, sanitizeTuning, isCustomTuning, difficultyLabel, getEffectiveConfig });
 })();
 
 if (typeof module !== "undefined" && module.exports) module.exports = OMMConfig;

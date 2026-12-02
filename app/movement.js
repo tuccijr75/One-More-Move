@@ -45,7 +45,7 @@ const OMMMovement = (() => {
     return !gameState.phaseUsed && hasPhaseDestination(gameState, enemyKeys);
   }
 
-  function createMovement({ getState, performanceNow, setStatus, updateHud, playMoveSound, handleDeath, advanceStage, queueTurn }) {
+  function createMovement({ getState, performanceNow, setStatus, updateHud, playMoveSound, handleDeath, advanceStage, queueTurn, emitEffect = () => {} }) {
     function movePlayer(gameState, destination) {
       gameState.player = destination;
       gameState.playerTrail.unshift(posKey(destination));
@@ -67,7 +67,9 @@ const OMMMovement = (() => {
         if (phasedEnemy) phasedEnemy.stunned = Math.max(phasedEnemy.stunned, 1);
         gameState.phaseArmed = false;
         gameState.phaseUsed = true;
+        const origin = gameState.player;
         movePlayer(gameState, second);
+        emitEffect(gameState, "phase", [origin, first, second], phasedEnemy ? [phasedEnemy.id] : []);
         playMoveSound();
         return completePlayerMove(gameState);
       }
@@ -93,7 +95,10 @@ const OMMMovement = (() => {
       }
       if (usesWallIgnore) gameState.wallIgnoreArmed = false;
 
+      const origin = gameState.player;
       movePlayer(gameState, destination);
+      if (isDiagonal) emitEffect(gameState, "diagonal", [origin, destination]);
+      if (usesWallIgnore) emitEffect(gameState, "wall", [destination]);
       const steppedEnemy = gameState.enemies.find((enemy) => samePosition(enemy, destination));
       if (steppedEnemy) {
         handleDeath(gameState, "Intercepted.", steppedEnemy);

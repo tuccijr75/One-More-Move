@@ -23,12 +23,22 @@ jobs:
           if ((npm --version) -ne '11.11.0') { throw 'Unexpected npm version; verify toolchain before building' }
       - name: Install locked dependencies
         run: npm ci --no-fund
-      - name: Audit dependency severity
-        run: npm audit --audit-level=high
+      - name: Audit all dependency findings
+        shell: pwsh
+        run: |
+          npm audit --json | Set-Content -Encoding utf8 npm-audit.json
+          if ($LASTEXITCODE -notin @(0,1)) { throw 'Audit execution failed' }
+          node scripts/check-release-audit.js npm-audit.json
+          if ($LASTEXITCODE -ne 0) { throw 'Unapproved audit finding' }
       - name: Verify frozen gameplay baseline
         run: npm run refactor:check
       - name: Validate and package Windows
         run: npm run build -- --win nsis
+      - name: Verify packaged payload
+        shell: pwsh
+        run: |
+          node scripts/check-desktop-payload.js dist/desktop/win-unpacked/resources/app.asar
+          if ($LASTEXITCODE -ne 0) { throw 'ASAR source parity failed' }
       - name: Record installer hashes
         shell: pwsh
         run: |

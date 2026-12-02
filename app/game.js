@@ -10,7 +10,7 @@ const OMMCore = (() => {
   const grid = typeof module !== "undefined" && module.exports ? require("./grid.js") : OMMGrid;
   const { GRID_SIZE, posKey, samePosition, getNeighbors, reachableTilesFrom, shortestPathDist, shortestPathDistToAny, countEscapeOptionsAt } = grid;
   const config = typeof module !== "undefined" && module.exports ? require("./config.js") : OMMConfig;
-  const { DEFAULT_TUNING, BASE_DIFFICULTY_CONFIG, isDifficulty, sanitizeTuning, getEffectiveConfig } = config;
+  const { DEFAULT_TUNING, BASE_DIFFICULTY_CONFIG, isDifficulty, sanitizeTuning, isCustomTuning, difficultyLabel, getEffectiveConfig } = config;
   const generation = typeof module !== "undefined" && module.exports ? require("./generation.js") : OMMGeneration;
   const { createRng, randomSeed, buildWalls, chooseRevivalTile } = generation;
   const INTENT_FLASH_MS = 100;
@@ -30,11 +30,14 @@ const OMMCore = (() => {
   const { memoryStore, loadMemoryStore, saveMemoryStore, loadTuning, persistTuning } = storageModule.createStorage({ hasDOM, debugLog });
 
   function saveTuning(next) {
+    // A settings dialog left open during a restart cannot modify an active run.
+    if (state && !state.gameOver) return false;
     tuning = sanitizeTuning(next);
     persistTuning(tuning);
+    return true;
   }
 
-  const { cacheUI, bindUI, openSettings, updateHud, setStatus, showStageBanner, showOverlay, hideOverlay, render, startAnimationLoop, playMoveSound, playEnemySound, playDeathSound, focusCanvas } = presentationModule.createPresentation({
+  const { cacheUI, bindUI, openSettings, updateHud, emitEffect, setStatus, showStageBanner, showOverlay, hideOverlay, render, startAnimationLoop, playMoveSound, playEnemySound, playDeathSound, focusCanvas } = presentationModule.createPresentation({
     hasDOM, getState: () => state, getDifficulty: () => difficulty, getTuning: () => tuning,
     getMuted: () => muted, saveTuning, performanceNow, runCommand, attemptMove: (dx, dy) => attemptMove(dx, dy),
   });
@@ -47,7 +50,7 @@ const OMMCore = (() => {
   const progression = typeof module !== "undefined" && module.exports ? require("./progression.js") : OMMProgression;
   const { hasPlayerEscape } = movementModule;
   const { attemptMove, activateWallIgnore, activateFreezeTurn, activatePhaseStep, beginTimeFreeze, endTimeFreeze } = movementModule.createMovement({
-    getState: () => state, performanceNow, setStatus, updateHud, playMoveSound, handleDeath, advanceStage, queueTurn,
+    getState: () => state, performanceNow, setStatus, updateHud, playMoveSound, handleDeath, advanceStage, queueTurn, emitEffect,
   });
 
   /* =========================
@@ -80,7 +83,7 @@ const OMMCore = (() => {
   function initializeState(seed, seedMode) {
     return stateModule.initializeState(seed, seedMode, {
       runId: ++runSequence, difficulty, tuning,
-      best: Number(memoryStore.bestScores[getBestKey(seedMode, seed, difficulty)] || 0),
+      best: isCustomTuning(tuning) ? 0 : Number(memoryStore.bestScores[getBestKey(seedMode, seed, difficulty)] || 0),
     });
   }
 
@@ -94,7 +97,14 @@ const OMMCore = (() => {
   }
 
   function advanceStage(gameState) {
+    const entry = gameState.portal;
+    const heldLife = gameState.hasExtraLife;
     progression.advanceStage(gameState, tuning);
+    if (entry) emitEffect(gameState, "portal", [entry]);
+    if (!heldLife && gameState.hasExtraLife) {
+      emitEffect(gameState, "lifeEarned", [gameState.player]);
+      if (hasDOM) setStatus(gameState, "EXTRA LIFE EARNED", 800);
+    }
     gameState.effects.stageBannerUntil = performanceNow() + 600;
     showStageBanner(gameState.stage);
     debugLog("Effective config", getEffectiveConfig(gameState.difficulty, gameState.stage, gameState.tuning));
@@ -105,7 +115,7 @@ const OMMCore = (() => {
     progression.finalizeTurn(gameState, tuning, {
       debugAssertPortal,
       onBest(gameState) {
-        if (!headlessRuntime) {
+        if (!headlessRuntime && !isCustomTuning(gameState.tuning)) {
           memoryStore.bestScores[getBestKey(gameState.seedMode, gameState.seed, gameState.difficulty)] = gameState.best;
           saveMemoryStore();
         }
@@ -118,8 +128,10 @@ const OMMCore = (() => {
     if (gameState.hasExtraLife) {
       const revivalTile = chooseRevivalTile(gameState);
       if (revivalTile) {
+        const impact = gameState.player;
         gameState.hasExtraLife = false;
         gameState.player = revivalTile;
+        emitEffect(gameState, "lifeUsed", [impact, revivalTile]);
         gameState.playerTrail.unshift(posKey(revivalTile));
         gameState.playerTrail = gameState.playerTrail.slice(0, 2);
         setStatus(gameState, "EXTRA LIFE USED", 1200);
@@ -150,6 +162,7 @@ const OMMCore = (() => {
       const cfg = getEffectiveConfig(gameState.difficulty, gameState.stage, gameState.tuning);
       if (gameState.freezeNext) {
         gameState.freezeNext = false;
+        emitEffect(gameState, "freeze", [], gameState.enemies.map(enemy => enemy.id));
         finalizeTurn(gameState);
         return true;
       }
@@ -207,7 +220,7 @@ const OMMCore = (() => {
       const { seed, seedMode } = state;
       beginRun(seed, seedMode);
       if (hasDOM) document.getElementById("stage-banner")?.classList.add("hidden");
-      setStatus(state, `${difficulty.toUpperCase()} — NEW RUN`, 1200);
+      setStatus(state, `${difficultyLabel(state.difficulty, state.tuning)} — NEW RUN`, 1200);
     }
     return true;
   }
