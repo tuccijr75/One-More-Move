@@ -512,4 +512,51 @@ function frequencies(tones) { return tones.map(tone => tone.frequency[0]?.[0]); 
   assert.equal(api.__ommMove(1, 0), true, "audio failure cannot interrupt gameplay");
   assert.equal(state.turns, 1);
 }
-console.log("One More Move browser smoke and audio event tests passed.");
+// Suspended audio must not replay old gestures, even when the browser eventually unlocks.
+(async () => {
+  async function suspendedFixture() {
+    const recorder = audioRecorder();
+    let unlock;
+    let instance;
+    class Suspended extends recorder.AudioContext {
+      constructor() { super(); this.state = "suspended"; instance = this; }
+      resume() { return new Promise(resolve => { unlock = () => { this.state = "running"; resolve(); }; }); }
+    }
+    const fixture = effectFixture({ AudioContext: Suspended });
+    return { ...fixture, ...recorder, release() { unlock(); }, running() { instance.state = "running"; } };
+  }
+  {
+    const { api, tones, release } = await suspendedFixture();
+    assert.equal(api.__ommCommand("phase"), true);
+    assert.equal(api.__ommMove(1, 0), true);
+    assert.equal(tones.length, 0);
+    release(); await Promise.resolve(); await Promise.resolve();
+    assert.deepEqual(frequencies(tones), [340, 720], "fresh suspended cue plays once after unlock");
+  }
+  {
+    const { api, tones, release } = await suspendedFixture();
+    assert.equal(api.__ommCommand("phase"), true);
+    assert.equal(api.__ommMove(1, 0), true);
+    now += 121;
+    release(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(tones.length, 0, "stale cue is discarded");
+  }
+  {
+    const { api, tones, release } = await suspendedFixture();
+    assert.equal(api.__ommCommand("phase"), true);
+    assert.equal(api.__ommMove(1, 0), true);
+    assert.equal(api.__ommCommand("restart"), true);
+    release(); await Promise.resolve(); await Promise.resolve();
+    assert.equal(tones.length, 0, "pending cue cannot leak across runs");
+  }
+  {
+    const { api, state, tones, release, running } = await suspendedFixture();
+    state.tokens.timeFreeze = 1;
+    assert.equal(api.__ommCommand("time-start"), true);
+    running();
+    assert.equal(api.__ommCommand("time-end"), true);
+    release(); await Promise.resolve(); await Promise.resolve();
+    assert.deepEqual(frequencies(tones), [260], "already audible release is not followed by stale activation");
+  }
+  console.log("One More Move browser smoke and audio event tests passed.");
+})().catch(error => { console.error(error); process.exitCode = 1; });

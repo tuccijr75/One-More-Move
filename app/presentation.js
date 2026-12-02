@@ -121,12 +121,13 @@ const OMMPresentation = (() => {
       ui.settingsReset?.addEventListener("click", resetSettings);
       ui.canvas?.addEventListener("click", () => ui.canvas.focus());
       window.addEventListener("pointerdown", ensureAudio, true);
+      window.addEventListener("pointerup", ensureAudio, true);
       window.addEventListener("keydown", handleKeyDown);
       window.addEventListener("keyup", handleKeyUp);
     }
 
     function handleKeyDown(event) {
-      ensureAudio();
+      ensureAudio(event);
       const key = event.key.toLowerCase();
       const blocked = ["arrowup", "arrowdown", "arrowleft", "arrowright", "w", "a", "s", "d", " ", "escape"];
       if (blocked.includes(key)) event.preventDefault();
@@ -532,7 +533,7 @@ const OMMPresentation = (() => {
       }
     }
 
-    function ensureAudio() {
+    function ensureAudio(event) {
       if (!hasDOM || getMuted()) return null;
       try {
         if (!audioContext) {
@@ -540,7 +541,13 @@ const OMMPresentation = (() => {
           if (!Audio) return null;
           audioContext = new Audio();
         }
-        if ((audioContext.state === "suspended" || audioContext.state === "interrupted") && !resumePending) {
+        const locked = audioContext.state === "suspended" || audioContext.state === "interrupted";
+        // Touch pointerdown may precede browser activation. Retry at a trusted release
+        // or key gesture; the original pending resume handles the single queued cue.
+        if (locked && resumePending && event?.isTrusted && (event.type === "pointerup" || event.type === "keydown")) {
+          Promise.resolve(audioContext.resume()).catch(() => {});
+        }
+        if (locked && !resumePending) {
           resumePending = true;
           Promise.resolve(audioContext.resume()).then(() => {
             resumePending = false;
@@ -567,11 +574,15 @@ const OMMPresentation = (() => {
       if (!ctx) return;
       const definition = CUES[kind];
       if (ctx.state !== "running") {
-        if (resumePending && (!pendingCue || definition.priority >= CUES[pendingCue.kind].priority)) {
-          pendingCue = { kind, state: getState(), requested: performanceNow() };
+        const now = performanceNow();
+        if (resumePending && (!pendingCue || pendingCue.state !== getState() ||
+            now - pendingCue.requested > 120 || definition.priority >= CUES[pendingCue.kind].priority)) {
+          pendingCue = { kind, state: getState(), requested: now };
         }
         return;
       }
+      // A newly accepted audible cue supersedes anything queued during suspension.
+      pendingCue = null;
       try {
         const now = ctx.currentTime;
         // A single motif at a time: revival takes precedence over portal/movement,
