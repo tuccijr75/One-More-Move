@@ -7,7 +7,7 @@ const OMMPresentation = (() => {
   const { manhattan } = grid;
   const { SETTINGS_VERSION, DEFAULT_TUNING, isCustomTuning, difficultyLabel, getEffectiveConfig } = config;
   const CELL_SIZE = 60;
-  const EFFECT_MS = Object.freeze({ phase: 200, wall: 250, diagonal: 150, freeze: 300, lifeEarned: 800, lifeUsed: 500, portal: 350 });
+  const EFFECT_MS = Object.freeze({ phase: 420, wall: 380, diagonal: 240, freeze: 450, lifeEarned: 800, lifeUsed: 650, portal: 450 });
   const BLUE = "#76baff", CYAN = "#8cecff", GOLD = "#ffd36c", WHITE = "#ffffff";
   const MAX_EFFECTS = 24;
 
@@ -269,48 +269,86 @@ const OMMPresentation = (() => {
       ctx.strokeRect(point.x * CELL_SIZE + 2, point.y * CELL_SIZE + 2, CELL_SIZE - 4, CELL_SIZE - 4);
     }
 
-    function renderEffects(state, now, reduced) {
+    // A single smooth dip and recovery, with a nonzero visibility floor.
+    function phaseOpacity(effect, now, reduced) {
+      const t = Math.max(0, Math.min(1, (now - effect.started) / EFFECT_MS[effect.kind]));
+      return reduced ? 0.72 : 1 - 0.52 * Math.sin(Math.PI * t);
+    }
+
+    function renderEffects(state, now, reduced, underlay) {
       const ctx = ui.ctx;
-      visualEffects = visualEffects.filter(effect => now - effect.started < EFFECT_MS[effect.kind]);
       for (const effect of visualEffects) {
         const progress = Math.max(0, (now - effect.started) / EFFECT_MS[effect.kind]);
         const t = reduced ? 0.4 : progress;
-        const fade = reduced ? 0.7 : 1 - progress;
+        const fade = reduced ? 0.82 : 1 - progress * progress;
+        const pathEffect = effect.kind === "phase" || effect.kind === "diagonal";
+        if (underlay !== pathEffect) continue;
         const [from, to] = effect.points;
         ctx.save();
         switch (effect.kind) {
-          case "phase":
+          case "phase": {
+            const end = effect.points[2];
+            ctx.shadowColor = BLUE;
+            ctx.shadowBlur = reduced ? 0 : 7;
+            trail(from, end, BLUE, 0.23 * fade, 13);
+            trail(from, end, BLUE, 0.85 * fade, 4);
             for (const [index, point] of effect.points.slice(0, -1).entries()) {
               ctx.fillStyle = BLUE;
-              ctx.globalAlpha = (0.16 + index * 0.12) * fade;
+              ctx.globalAlpha = (0.28 + index * 0.10) * fade;
               ctx.fillRect(point.x * CELL_SIZE + 8, point.y * CELL_SIZE + 8, CELL_SIZE - 16, CELL_SIZE - 16);
+              outline(point, BLUE, 0.58 * fade);
+            }
+            // A small traveling highlight, never a second apparent player tile.
+            if (!reduced) {
+              const position = { x: from.x + (end.x - from.x) * t, y: from.y + (end.y - from.y) * t };
+              ring(position, 8, BLUE, 0.8 * fade, 2);
             }
             break;
+          }
           case "wall":
             // Keep the ripple inside the wall tile, leaving nearby routes unobscured.
-            ring(from, 9 + 18 * t, BLUE, 0.85 * fade);
-            ring(from, 5 + 10 * t, BLUE, 0.45 * fade, 1);
+            ctx.shadowColor = BLUE;
+            ctx.shadowBlur = reduced ? 0 : 5;
+            outline(from, BLUE, 0.88 * fade, 2);
+            ring(from, 10 + 16 * t, BLUE, fade, 3);
+            ring(from, 5 + 13 * t, BLUE, 0.62 * fade, 2);
             break;
           case "diagonal":
-            trail(from, to, BLUE, 0.65 * fade, 3);
+            ctx.shadowColor = BLUE;
+            ctx.shadowBlur = reduced ? 0 : 6;
+            trail(from, to, BLUE, 0.27 * fade, 10);
+            trail(from, to, BLUE, 0.95 * fade, 3);
             break;
           case "freeze":
             if (effect.stage === state.stage) {
               for (const enemy of state.enemies) {
-                if (effect.enemyIds.includes(enemy.id)) outline(enemy, CYAN, fade);
+                if (!effect.enemyIds.includes(enemy.id)) continue;
+                ctx.shadowColor = CYAN;
+                ctx.shadowBlur = reduced ? 0 : 6;
+                outline(enemy, CYAN, 0.92 * fade, 3);
+                ctx.shadowBlur = 0;
+                ctx.globalAlpha = 0.18 * fade;
+                ctx.strokeStyle = CYAN;
+                ctx.lineWidth = 1;
+                ctx.strokeRect(enemy.x * CELL_SIZE + 8, enemy.y * CELL_SIZE + 8, CELL_SIZE - 16, CELL_SIZE - 16);
               }
             }
             break;
           case "lifeEarned":
-            ring(from, 30 + 34 * t, GOLD, fade, 3);
-            ring(from, 27 + 18 * t, GOLD, 0.5 * fade);
+            ctx.shadowColor = GOLD;
+            ctx.shadowBlur = reduced ? 0 : 8;
+            ring(from, 30 + 34 * t, GOLD, fade, 3.5);
+            ring(from, 27 + 18 * t, GOLD, 0.7 * fade, 2.5);
+            outline(from, GOLD, 0.8 * fade, 2);
             break;
           case "lifeUsed":
             // Fracture at the lethal position; restoration at the actual safe destination.
             if (reduced || t < 0.6) {
               ctx.strokeStyle = GOLD;
               ctx.globalAlpha = reduced ? 0.75 : 1 - t / 0.6;
-              ctx.lineWidth = 2;
+              ctx.lineWidth = 3;
+              ctx.shadowColor = GOLD;
+              ctx.shadowBlur = reduced ? 0 : 6;
               for (let i = 0; i < 6; i++) {
                 const start = i * Math.PI / 3 + t * 0.2;
                 ctx.beginPath();
@@ -318,17 +356,31 @@ const OMMPresentation = (() => {
                 ctx.stroke();
               }
             }
-            if (reduced || t >= 0.25) ring(to, 28 + 24 * t, GOLD, fade, 3);
+            if (reduced || t >= 0.25) {
+              ctx.shadowColor = GOLD;
+              ctx.shadowBlur = reduced ? 0 : 8;
+              ring(to, 28 + 24 * t, GOLD, fade, 3.5);
+              outline(to, GOLD, 0.8 * fade, 2);
+            }
             break;
           case "portal":
-            ring(from, 46 - 32 * t, WHITE, 0.8 * fade, 2);
+            ctx.shadowColor = WHITE;
+            ctx.shadowBlur = reduced ? 0 : 6;
+            ring(from, 46 - 32 * t, WHITE, 0.95 * fade, 3);
+            ring(from, 34 - 22 * t, WHITE, 0.55 * fade, 2);
             break;
         }
         ctx.restore();
       }
-      if (state.holdSpace && !state.gameOver) {
+      if (!underlay && state.holdSpace && !state.gameOver) {
         ctx.save();
-        outline(state.player, CYAN, reduced ? 0.85 : 0.7 + 0.25 * Math.sin(now * 0.009), 3);
+        ctx.strokeStyle = CYAN;
+        ctx.globalAlpha = 0.27;
+        ctx.lineWidth = 3;
+        ctx.strokeRect(2, 2, ui.canvas.width - 4, ui.canvas.height - 4);
+        ctx.shadowColor = CYAN;
+        ctx.shadowBlur = reduced ? 0 : 9;
+        outline(state.player, CYAN, reduced ? 0.9 : 0.78 + 0.18 * Math.sin(now * 0.009), 3.5);
         ctx.restore();
       }
     }
@@ -340,6 +392,18 @@ const OMMPresentation = (() => {
       const now = performanceNow();
       const reduced = motionPreference?.matches === true;
       const timeFrozen = state.holdSpace && !state.gameOver;
+      visualEffects = visualEffects.filter(effect => now - effect.started < EFFECT_MS[effect.kind]);
+      const stageEffects = visualEffects.filter(effect => effect.stage === state.stage);
+      const wallPhases = new Map();
+      const enemyPhases = new Map();
+      for (const effect of stageEffects) {
+        if (effect.kind === "wall") {
+          const { x, y } = effect.points[0];
+          wallPhases.set(`${x},${y}`, phaseOpacity(effect, now, reduced));
+        } else if (effect.kind === "phase") {
+          for (const id of effect.enemyIds) enemyPhases.set(id, phaseOpacity(effect, now, reduced));
+        }
+      }
       const ctx = ui.ctx;
       ctx.clearRect(0, 0, ui.canvas.width, ui.canvas.height);
       ctx.fillStyle = "#000";
@@ -347,7 +411,15 @@ const OMMPresentation = (() => {
 
       for (const key of state.walls) {
         const [x, y] = key.split(",").map(Number);
+        const opacity = wallPhases.get(key);
+        if (opacity !== undefined) ctx.save();
+        if (opacity !== undefined) ctx.globalAlpha = opacity;
         drawTile(x, y, "#5a5a5a");
+        if (opacity !== undefined) {
+          ctx.globalAlpha = 1;
+          outline({ x, y }, BLUE, 0.8, 2);
+          ctx.restore();
+        }
       }
 
       if (state.portal) {
@@ -368,13 +440,22 @@ const OMMPresentation = (() => {
         }
       }
 
+      // Movement trails are beneath live entities, never over their tactical markers.
+      renderEffects(state, now, reduced, true);
+
       state.enemies.forEach((enemy) => {
         ctx.save();
         const pulse = reduced ? 0.5 : (Math.sin(now * 0.008 + enemy.phase) + 1) / 2;
-        ctx.globalAlpha = enemy.stunned > 0 ? 0.55 : 1;
+        const phaseAlpha = enemyPhases.get(enemy.id);
+        ctx.globalAlpha = phaseAlpha ?? (enemy.stunned > 0 ? 0.55 : 1);
         ctx.shadowColor = timeFrozen ? "rgba(165,92,92,0.6)" : "rgba(255,80,80,0.75)";
         ctx.shadowBlur = 4 + pulse * 12;
         drawTile(enemy.x, enemy.y, enemy.stunned > 0 ? "#6aaeff" : timeFrozen ? "#a45a5a" : "#c43636");
+        if (phaseAlpha !== undefined) {
+          ctx.shadowColor = BLUE;
+          ctx.shadowBlur = reduced ? 0 : 5;
+          outline(enemy, BLUE, 0.92, 3);
+        }
         ctx.restore();
       });
 
@@ -384,7 +465,7 @@ const OMMPresentation = (() => {
       drawTile(state.player.x, state.player.y, "#3a7bd5");
       ctx.restore();
 
-      renderEffects(state, now, reduced);
+      renderEffects(state, now, reduced, false);
 
       if (state.effects.freezeUntil > performanceNow() && state.effects.killer) {
         ctx.fillStyle = "rgba(255,107,107,0.75)";

@@ -34,23 +34,24 @@ function createElement(id) {
 
 let now = 1000, frame, reducedMotion = false;
 const arcs = [], fills = [], outlines = [], lines = [];
-let strokeColor, fillColor;
+let strokeColor, fillColor, fillAlpha = 1;
+const alphaStack = [];
 const context2d = {
   clearRect() {},
-  fillRect(...args) { fills.push([fillColor, ...args]); },
+  fillRect(...args) { fills.push([fillColor, ...args, fillAlpha]); },
   strokeRect(...args) { outlines.push([strokeColor, ...args]); },
   beginPath() {},
   arc(...args) { arcs.push([strokeColor, ...args]); },
   moveTo() {},
   lineTo(...args) { lines.push([strokeColor, ...args]); },
   stroke() {},
-  save() {},
-  restore() {},
+  save() { alphaStack.push(fillAlpha); },
+  restore() { fillAlpha = alphaStack.pop(); },
   set fillStyle(value) { fillColor = value; },
   set strokeStyle(value) { strokeColor = value; },
   set shadowColor(value) {},
   set shadowBlur(value) {},
-  set globalAlpha(value) {},
+  set globalAlpha(value) { fillAlpha = value; },
 };
 
 const ids = [
@@ -265,13 +266,40 @@ function effectFixture() {
   assert.equal(fills.filter(([color]) => color === "#76baff").length, 2);
   assert.equal(state.turns, 1);
   assert.equal(state.inputLocked, false, "visual duration does not lock input");
-  now += 200;
+  now += 420;
   drawFrame();
   assert.equal(fills.some(([color]) => color === "#76baff"), false);
   assert.equal(outlines.some(([color]) => color === "#8cecff"), true, "freeze lasts independently");
-  now += 100;
+  now += 30;
   drawFrame();
   assert.equal(outlines.some(([color]) => color === "#8cecff"), false);
+}
+{
+  const { api, state } = effectFixture();
+  state.enemies[0].x = 6;
+  state.enemies[0].y = 5;
+  state.enemies.push({ id: 1, x: 0, y: 1, phase: 0, stunned: 0, intent: null, intentLock: 0 });
+  assert.equal(api.__ommCommand("phase"), true);
+  assert.equal(api.__ommMove(1, 0), true);
+  assert.equal(state.enemies[0].stunned, 1);
+  now += 210;
+  drawFrame();
+  const affected = fills.find(([color, x, y]) => color === "#6aaeff" && x === 364 && y === 304);
+  const unaffected = fills.find(([color, x, y]) => color === "#c43636" && x === 4 && y === 64);
+  assert.ok(affected && affected[5] >= 0.47 && affected[5] <= 0.50, "phased enemy has bounded transparency");
+  assert.equal(unaffected[5], 1, "unaffected enemy stays fully visible");
+  assert.equal(state.inputLocked, false);
+  reducedMotion = true;
+  drawFrame();
+  const reducedAlpha = fills.find(([color, x]) => color === "#6aaeff" && x === 364)[5];
+  now += 40;
+  drawFrame();
+  assert.equal(fills.find(([color, x]) => color === "#6aaeff" && x === 364)[5], reducedAlpha);
+  assert.equal(reducedAlpha, 0.72);
+  reducedMotion = false;
+  now += 170;
+  drawFrame();
+  assert.equal(fills.find(([color, x]) => color === "#6aaeff" && x === 364)[5], 0.55, "returns to normal stunned rendering");
 }
 {
   const { api, state } = effectFixture();
@@ -283,9 +311,14 @@ function effectFixture() {
   assert.equal(api.__ommMove(1, 0), true);
   drawFrame();
   assert.equal(arcs.filter(([color]) => color === "#76baff").length, 2);
-  now += 250;
+  now += 190;
+  drawFrame();
+  const wall = fills.find(([color, x, y]) => color === "#5a5a5a" && x === 364 && y === 304);
+  assert.ok(wall && wall[5] >= 0.47 && wall[5] <= 0.50, "wall fades without disappearing");
+  now += 190;
   drawFrame();
   assert.equal(arcs.length, 0);
+  assert.equal(fills.find(([color, x, y]) => color === "#5a5a5a" && x === 364 && y === 304)[5], 1, "wall opacity restored");
 }
 {
   const { api, state } = effectFixture();
@@ -293,7 +326,7 @@ function effectFixture() {
   assert.equal(api.__ommMove(1, 1), true);
   drawFrame();
   assert.equal(lines.some(([color]) => color === "#76baff"), true);
-  now += 150;
+  now += 240;
   drawFrame();
   assert.equal(lines.length, 0);
 }
@@ -327,11 +360,11 @@ function effectFixture() {
   drawFrame();
   assert.deepEqual(arcs.map(arc => arc[3]), staticRadii, "reduced motion has static geometry");
   reducedMotion = false;
-  now += 250;
+  now += 350;
   drawFrame();
   assert.equal(arcs.some(([color]) => color === "#ffffff"), false);
   assert.equal(arcs.some(([color]) => color === "#ffd36c"), true);
-  now += 450;
+  now += 350;
   drawFrame();
   assert.equal(arcs.length, 0);
   assert.equal(elements.get("status").classList.contains("hidden"), false, "legacy status expires after its deadline");
@@ -349,7 +382,7 @@ function effectFixture() {
   assert.equal(state.gameOver, false);
   drawFrame();
   assert.equal(arcs.filter(([color]) => color === "#ffd36c").length, 6);
-  now += 300;
+  now += 400;
   drawFrame();
   assert.equal(arcs.filter(([color]) => color === "#ffd36c").length, 1);
   assert.equal(api.__ommCommand("restart"), true);

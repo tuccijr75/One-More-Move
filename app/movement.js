@@ -69,7 +69,7 @@ const OMMMovement = (() => {
         gameState.phaseUsed = true;
         const origin = gameState.player;
         movePlayer(gameState, second);
-        emitEffect(gameState, "phase", [origin, first, second]);
+        emitEffect(gameState, "phase", [origin, first, second], phasedEnemy ? [phasedEnemy.id] : []);
         playMoveSound();
         return completePlayerMove(gameState);
       }
