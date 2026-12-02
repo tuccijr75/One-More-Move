@@ -132,16 +132,58 @@ Log 'ORDINARY UNINSTALL PASS'
 if (Test-Path $key) { throw 'Internal installation registration still present after repair' }
 # Conflicting registration from a legacy per-user installer must be refused.
 # Use only the product-specific GUID discovered from the disposable test install.
+# Pinned stock installer.nsi .onInit calls SetOutPath $INSTDIR BEFORE customInit,
+# so a refused installer may create an empty destination. An empty directory is
+# not an installation: require zero contents, zero machine registrations,
+# unchanged legacy registration and preserved data.
 $userKey = $key.Replace('HKLM:', 'HKCU:')
-if (Test-Path $userKey) { throw 'Unexpected legacy key' }
+$guid = Split-Path $key -Leaf
+$userUninstallKey = Join-Path $hkcu $guid
+$legacyDir = Join-Path $root 'Legacy Per User'
+New-Item -ItemType Directory -Path $legacyDir | Out-Null
+$legacySentinel = Join-Path $legacyDir 'legacy-payload-sentinel.txt'
+Set-Content -LiteralPath $legacySentinel -Value 'legacy-payload' -NoNewline
+if ((Test-Path $userKey) -or (Test-Path $userUninstallKey)) { throw 'Unexpected legacy key' }
+
+function Assert-ScopeRefusal([string]$label) {
+  $exit = Invoke-Bounded $installer "/S /allusers /D=$dest" $label
+  $exists = Test-Path -LiteralPath $dest
+  $contents = @()
+  if ($exists) {
+    $target = Get-Item -LiteralPath $dest -Force
+    if (!$target.PSIsContainer -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refused installer created an unexpected target type' }
+    $contents = @(Get-ChildItem -LiteralPath $dest -Force)
+  }
+  $machineCount = (Entries $hklm).Count
+  $machineInternal = Test-Path -LiteralPath $key
+  Log ("SCOPE REFUSAL exit={0} targetExists={1} targetEntries={2} machineEntries={3} machineInternal={4}" -f $exit, $exists, $contents.Count, $machineCount, $machineInternal)
+  if ($exit -ne 1 -or $contents.Count -ne 0 -or $machineCount -ne 0 -or $machineInternal) { throw "Conflicting scope was not safely refused: $label" }
+  if (!(Test-Path -LiteralPath $legacySentinel) -or (Get-Content -LiteralPath $legacySentinel -Raw) -ne 'legacy-payload') { throw 'Legacy payload changed' }
+  Assert-Data
+  if ($exists) { Remove-Item -LiteralPath $dest -ErrorAction Stop }
+}
 New-Item -Path $userKey -Force | Out-Null
-New-ItemProperty -LiteralPath $userKey -Name InstallLocation -Value (Join-Path $root 'Legacy Per User') -PropertyType String | Out-Null
+New-ItemProperty -LiteralPath $userKey -Name InstallLocation -Value $legacyDir -PropertyType String | Out-Null
 try {
-  $exit = Invoke-Bounded $installer "/S /allusers /D=$dest" 'conflicting legacy scope'
-  if ($exit -eq 0 -or (Test-Path $dest) -or (Entries $hklm).Count -ne 0) { throw 'Conflicting scope was not refused' }
-  Log 'LEGACY SCOPE PASS: refused without installing'
+  Assert-ScopeRefusal 'conflicting legacy internal registration'
+  if ((Get-ItemProperty -LiteralPath $userKey -Name InstallLocation).InstallLocation -ne $legacyDir -or (Entries $hkcu).Count -ne 0) { throw 'Legacy internal registration changed' }
+  Log 'LEGACY SCOPE PASS: internal registration preserved; no installed files'
 } finally {
   Remove-Item -LiteralPath $userKey
+}
+
+# Independently exercise the orphaned uninstall-entry-only case.
+$legacyUninstall = '"' + (Join-Path $legacyDir 'Uninstall One More Move.exe') + '" /currentuser'
+New-Item -Path $userUninstallKey -Force | Out-Null
+New-ItemProperty -LiteralPath $userUninstallKey -Name DisplayName -Value 'One More Move' -PropertyType String | Out-Null
+New-ItemProperty -LiteralPath $userUninstallKey -Name UninstallString -Value $legacyUninstall -PropertyType String | Out-Null
+try {
+  Assert-ScopeRefusal 'conflicting legacy uninstall registration'
+  $entry = @(Entries $hkcu)
+  if ($entry.Count -ne 1 -or $entry[0].PSChildName -ne $guid -or $entry[0].UninstallString -ne $legacyUninstall -or (Test-Path $userKey)) { throw 'Legacy uninstall registration changed' }
+  Log 'LEGACY UNINSTALL ENTRY PASS: registration preserved; no installed files'
+} finally {
+  Remove-Item -LiteralPath $userUninstallKey
 }
 Assert-Data
 Log 'LIFECYCLE PASS: install, reinstall, stale-uninstaller refusal, lost-registration guard, orphan repair, legacy scope refusal, uninstall and data preservation'
