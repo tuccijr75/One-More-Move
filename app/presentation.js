@@ -231,8 +231,7 @@ const OMMPresentation = (() => {
       ui?.overlay?.classList.add("hidden");
     }
 
-    function drawTile(x, y, color) {
-      const padding = 4;
+    function drawTile(x, y, color, padding = 4) {
       ui.ctx.fillStyle = color;
       ui.ctx.fillRect(x * CELL_SIZE + padding, y * CELL_SIZE + padding, CELL_SIZE - padding * 2, CELL_SIZE - padding * 2);
       ui.ctx.strokeStyle = "rgba(255,255,255,0.10)";
@@ -462,7 +461,9 @@ const OMMPresentation = (() => {
       ctx.save();
       ctx.shadowColor = "rgba(74,168,255,0.85)";
       ctx.shadowBlur = 12;
-      drawTile(state.player.x, state.player.y, "#3a7bd5");
+      // Leave a visible wall rim around the player while the traversed tile phases.
+      const phasedWallOccupied = wallPhases.has(`${state.player.x},${state.player.y}`);
+      drawTile(state.player.x, state.player.y, "#3a7bd5", phasedWallOccupied ? 11 : 4);
       ctx.restore();
 
       renderEffects(state, now, reduced, false);

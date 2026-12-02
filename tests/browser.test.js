@@ -315,10 +315,12 @@ function effectFixture() {
   drawFrame();
   const wall = fills.find(([color, x, y]) => color === "#5a5a5a" && x === 364 && y === 304);
   assert.ok(wall && wall[5] >= 0.47 && wall[5] <= 0.50, "wall fades without disappearing");
+  assert.ok(fills.some(([color, x, y, width]) => color === "#3a7bd5" && x === 371 && y === 311 && width === 38), "player remains solid with a visible phased wall rim");
   now += 190;
   drawFrame();
   assert.equal(arcs.length, 0);
   assert.equal(fills.find(([color, x, y]) => color === "#5a5a5a" && x === 364 && y === 304)[5], 1, "wall opacity restored");
+  assert.ok(fills.some(([color, x, y, width]) => color === "#3a7bd5" && x === 364 && y === 304 && width === 52), "player silhouette restored");
 }
 {
   const { api, state } = effectFixture();
