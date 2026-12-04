@@ -17,6 +17,7 @@ Owner-approved target: one responsive browser game, used on desktop, phones and 
 - `app/index.html`, `app/style.css`, `app/touch-controls.js`, `app/assets/`: canonical browser presentation.
 - `dist/web/`: generated, checked standalone HTML5 release directory; zip its contents with index.html at root for itch.io.
 - Electron `main.js`: loads the same canonical app/index.html for Game Jolt desktop packaging; no platform-copy engine.
+- `app/desktop-weekly.js` and `app/desktop-weekly.css`: Electron panel for CH-004 Weekly Challenges, ranked run submissions, and published rankings. Ranked runs use the shared seeded engine.
 - `dist/desktop/`: desktop packaging output.
 
 Run `npm run check` before release. Run `npm run build:web` and `npm run check:web` for web output; run `npm run build` for desktop packaging with dependencies installed. No publish is automated.

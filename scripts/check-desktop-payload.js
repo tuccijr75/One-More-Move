@@ -8,7 +8,13 @@ const asar = require("@electron/asar");
 const archive = process.argv[2];
 const manifest = JSON.parse(fs.readFileSync("dist/web/build-manifest.json", "utf8"));
 const source = JSON.parse(fs.readFileSync("package.json", "utf8"));
-const expected = [...Object.keys(manifest.files).map(name => "app/" + name), "main.js", "package.json"].sort();
+const expected = [
+  ...Object.keys(manifest.files).map(name => "app/" + name),
+  "app/desktop-weekly.js",
+  "app/desktop-weekly.css",
+  "main.js",
+  "package.json",
+].sort();
 const entries = asar.listPackage(archive).map(name => name.replace(/\\/g, "/").replace(/^\/+/, ""));
 // Compare portable names, but the ASAR v3 filesystem API expects native separators.
 const files = entries.filter(name => {

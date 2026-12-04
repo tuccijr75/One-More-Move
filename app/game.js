@@ -67,9 +67,9 @@ const OMMCore = (() => {
       ? (gameState.difficulty === "hard" ? "tactical-v2" : gameState.difficulty === "hardcore" ? "tactical-v4" : "baseline")
       : "baseline");
     if (policy !== "baseline") {
-      return ai.planTacticalMovesForState(gameState, cfg, tuning, policy);
+      return ai.planTacticalMovesForState(gameState, cfg, gameState.tuning || tuning, policy);
     }
-    return ai.planEnemyMovesForState(gameState, cfg, tuning);
+    return ai.planEnemyMovesForState(gameState, cfg, gameState.tuning || tuning);
   }
 
   /* =========================
@@ -80,15 +80,17 @@ const OMMCore = (() => {
     return Boolean(state && state === expected && state.runId === expected.runId);
   }
 
-  function initializeState(seed, seedMode) {
-    return stateModule.initializeState(seed, seedMode, {
-      runId: ++runSequence, difficulty, tuning,
-      best: isCustomTuning(tuning) ? 0 : Number(memoryStore.bestScores[getBestKey(seedMode, seed, difficulty)] || 0),
+  function initializeState(seed, seedMode, weekly) {
+    const gameState = stateModule.initializeState(seed, seedMode, {
+      runId: ++runSequence, difficulty: weekly?.difficulty ?? difficulty, tuning: weekly ? DEFAULT_TUNING : tuning,
+      best: weekly || isCustomTuning(tuning) ? 0 : Number(memoryStore.bestScores[getBestKey(seedMode, seed, difficulty)] || 0),
     });
+    if (weekly) gameState.weekly = { ...weekly, recorded: false };
+    return gameState;
   }
 
-  function beginRun(seed, seedMode) {
-    state = initializeState(seed, seedMode);
+  function beginRun(seed, seedMode, weekly) {
+    state = initializeState(seed, seedMode, weekly);
     hideOverlay();
     updateHud();
     startAnimationLoop();
@@ -96,10 +98,35 @@ const OMMCore = (() => {
     return state;
   }
 
+  function recordWeeklyResult(gameState, finish) {
+    const weekly = gameState.weekly;
+    if (!weekly || weekly.recorded) return;
+    if (weekly.kind === "portal-rush"
+      ? finish !== "first-arrival" || gameState.stage !== weekly.targetStage
+      : finish !== "finished") return;
+
+    weekly.recorded = true;
+    const board = Array(GRID_SIZE * GRID_SIZE).fill(".");
+    const place = (point, mark) => { board[point.y * GRID_SIZE + point.x] = mark; };
+    for (const wall of gameState.walls) {
+      const [x, y] = wall.split(",").map(Number);
+      place({ x, y }, "#");
+    }
+    for (const enemy of gameState.enemies) place(enemy, "E");
+    if (gameState.portal) place(gameState.portal, "O");
+    place(gameState.player, "P");
+    const proof = {
+      challenge: weekly.id, runId: weekly.runId, seed: gameState.seed,
+      difficulty: gameState.difficulty, turns: gameState.turns, stage: gameState.stage,
+      finish, board: board.join(""), defaultTuning: true,
+    };
+    document.dispatchEvent(new CustomEvent("omm:weekly-result", { detail: JSON.stringify(proof) }));
+  }
+
   function advanceStage(gameState) {
     const entry = gameState.portal;
     const heldLife = gameState.hasExtraLife;
-    progression.advanceStage(gameState, tuning);
+    progression.advanceStage(gameState, gameState.tuning);
     if (entry) emitEffect(gameState, "portal", [entry]);
     if (!heldLife && gameState.hasExtraLife) {
       emitEffect(gameState, "lifeEarned", [gameState.player]);
@@ -109,13 +136,14 @@ const OMMCore = (() => {
     showStageBanner(gameState.stage);
     debugLog("Effective config", getEffectiveConfig(gameState.difficulty, gameState.stage, gameState.tuning));
     updateHud();
+    recordWeeklyResult(gameState, "first-arrival");
   }
 
   function finalizeTurn(gameState) {
-    progression.finalizeTurn(gameState, tuning, {
+    progression.finalizeTurn(gameState, gameState.tuning, {
       debugAssertPortal,
       onBest(gameState) {
-        if (!headlessRuntime && !isCustomTuning(gameState.tuning)) {
+        if (!headlessRuntime && !gameState.weekly && !isCustomTuning(gameState.tuning)) {
           memoryStore.bestScores[getBestKey(gameState.seedMode, gameState.seed, gameState.difficulty)] = gameState.best;
           saveMemoryStore();
         }
@@ -145,6 +173,7 @@ const OMMCore = (() => {
     gameState.effects.freezeUntil = performanceNow() + DEATH_FREEZE_MS;
     gameState.effects.killer = killer ? { x: killer.x, y: killer.y } : null;
     playDeathSound();
+    recordWeeklyResult(gameState, "finished");
     render();
     if (hasDOM) setTimeout(() => {
       if (!activeState(gameState)) return;
@@ -212,13 +241,14 @@ const OMMCore = (() => {
 
   function setDifficulty(nextDifficulty) {
     if (!isDifficulty(nextDifficulty)) return false;
+    if (state?.weekly && !state.gameOver) return false;
     if (nextDifficulty === difficulty) return true;
     difficulty = nextDifficulty;
     memoryStore.difficulty = difficulty;
     saveMemoryStore();
     if (state) {
       const { seed, seedMode } = state;
-      beginRun(seed, seedMode);
+      beginRun(seed, state.weekly ? "REPLAY" : seedMode);
       if (hasDOM) document.getElementById("stage-banner")?.classList.add("hidden");
       setStatus(state, `${difficultyLabel(state.difficulty, state.tuning)} — NEW RUN`, 1200);
     }
@@ -374,6 +404,17 @@ const OMMCore = (() => {
     muted = memoryStore.muted;
     tuning = loadTuning();
     bindUI();
+    window.addEventListener("omm:weekly-start", event => {
+      if (!document.querySelector(".weekly-launcher") || typeof event.detail !== "string") return;
+      let challenge;
+      try { challenge = JSON.parse(event.detail); } catch { return; }
+      if (!challenge || !/^OMM-W\d{3,4}$/.test(challenge.id) || !/^[a-f0-9]{32}$/.test(challenge.runId) ||
+          !Number.isInteger(challenge.seed) || challenge.seed < 0 || challenge.seed > 0xffffffff ||
+          !isDifficulty(challenge.difficulty) || !["endurance", "deep-run", "portal-rush"].includes(challenge.kind) ||
+          (challenge.kind === "portal-rush" && (!Number.isInteger(challenge.targetStage) || challenge.targetStage < 2))) return;
+      beginRun(challenge.seed, "WEEKLY", challenge);
+      focusCanvas();
+    });
     beginRun(randomSeed(), "RUN");
     focusCanvas();
 
