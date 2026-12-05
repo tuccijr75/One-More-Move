@@ -15,6 +15,11 @@ const OMMCore = (() => {
   const { createRng, randomSeed, buildWalls, chooseRevivalTile } = generation;
   const INTENT_FLASH_MS = 100;
   const DEATH_FREEZE_MS = 280;
+  // Shared offline proof bounds; exceeding them never interrupts gameplay.
+  const WEEKLY_REPLAY_LIMITS = Object.freeze({ commands: 512, elapsedMs: 6 * 60 * 60 * 1000 });
+  const weeklyCaptures = new WeakMap();
+  // Binary fractional milliseconds: exact arithmetic in the bounded replay domain.
+  const REPLAY_TICKS_PER_MS = 1024;
 
   const hasDOM = typeof window !== "undefined" && typeof document !== "undefined";
   let state = null;
@@ -49,8 +54,8 @@ const OMMCore = (() => {
   const movementModule = typeof module !== "undefined" && module.exports ? require("./movement.js") : OMMMovement;
   const progression = typeof module !== "undefined" && module.exports ? require("./progression.js") : OMMProgression;
   const { hasPlayerEscape } = movementModule;
-  const { attemptMove, activateWallIgnore, activateFreezeTurn, activatePhaseStep, beginTimeFreeze, endTimeFreeze } = movementModule.createMovement({
-    getState: () => state, performanceNow, setStatus, updateHud, playMoveSound, handleDeath, advanceStage, queueTurn, emitEffect,
+  const { attemptMove: moveRaw, activateWallIgnore, activateFreezeTurn, activatePhaseStep, beginTimeFreeze, endTimeFreeze } = movementModule.createMovement({
+    getState: () => state, performanceNow, setStatus, updateHud, playMoveSound, handleDeath, advanceStage, queueTurn, emitEffect, cooldownClock,
   });
 
   /* =========================
@@ -91,11 +96,70 @@ const OMMCore = (() => {
 
   function beginRun(seed, seedMode, weekly) {
     state = initializeState(seed, seedMode, weekly);
+    if (weekly && hasDOM) weeklyCaptures.set(state, { startTick: Math.floor(performanceNow() * REPLAY_TICKS_PER_MS), commands: [], pending: null, executing: false, issue: null });
     hideOverlay();
     updateHud();
     startAnimationLoop();
     render();
     return state;
+  }
+
+  // Capture accepted external commands at their actual invocation, not internal
+  // movement hooks. Terminal callbacks can occur synchronously inside a move.
+  function captureCommand(action, execute) {
+    const gameState = state;
+    const capture = gameState && weeklyCaptures.get(gameState);
+    if (!capture || gameState.weekly.recorded || gameState.gameOver) return execute();
+    if (capture.executing) {
+      capture.issue = "REENTRANT_COMMAND";
+      return execute();
+    }
+    const invoked = replayTick(capture, performanceNow());
+    capture.sample = { invoked };
+    capture.executing = true;
+    let accepted;
+    try {
+      accepted = execute();
+      if (accepted === true && !capture.issue) {
+        const {ready, start, invoked} = capture.sample;
+        const at = ready ?? invoked, end = start ?? at;
+        const previous = capture.commands.at(-1);
+        const usesCooldown = action.type === "move" ? Boolean(action.dx && action.dy) : action.name !== "time-end";
+        if (!Number.isSafeInteger(invoked) || !Number.isSafeInteger(at) || !Number.isSafeInteger(end) ||
+            invoked < 0 || at < invoked || end < at || (previous && invoked < (previous.cooldownAt ?? previous.at)) ||
+            (usesCooldown ? ready === undefined || start === undefined : ready !== undefined || start !== undefined)) capture.issue = "CLOCK_INVALID";
+        else if (end > WEEKLY_REPLAY_LIMITS.elapsedMs * REPLAY_TICKS_PER_MS) capture.issue = "ELAPSED_LIMIT";
+        else if (capture.commands.length >= WEEKLY_REPLAY_LIMITS.commands) capture.issue = "COMMAND_LIMIT";
+        else capture.commands.push({ at, ...action, ...(usesCooldown ? {cooldownAt: end} : {}) });
+      }
+      return accepted;
+    } catch (error) {
+      capture.issue = "CAPTURE_ERROR";
+      throw error;
+    } finally {
+      capture.executing = false;
+      capture.sample = null;
+      if (capture.pending) {
+        const proof = capture.pending;
+        capture.pending = null;
+        if (accepted !== true) capture.issue ||= "TERMINAL_COMMAND_UNCONFIRMED";
+        emitWeeklyResult(proof, capture);
+      }
+    }
+  }
+
+  function attemptMove(dx, dy) {
+    return captureCommand({ type: "move", dx, dy }, () => moveRaw(dx, dy));
+  }
+
+  function emitWeeklyResult(proof, capture) {
+    const issue = capture?.issue || (!capture?.commands.length ? "CAPTURE_UNAVAILABLE" : null);
+    const replay = issue ? null : { replayVersion: 2, ...proof, commands: capture.commands.slice() };
+    // Legacy transport still selects only the original HUD fields. No replay
+    // submission or acceptance is enabled by this local evidence event.
+    document.dispatchEvent(new CustomEvent("omm:weekly-result", {
+      detail: JSON.stringify({ ...proof, replay, replayStatus: issue || "captured" })
+    }));
   }
 
   function recordWeeklyResult(gameState, finish) {
@@ -120,7 +184,9 @@ const OMMCore = (() => {
       difficulty: gameState.difficulty, turns: gameState.turns, stage: gameState.stage,
       finish, board: board.join(""), defaultTuning: true,
     };
-    document.dispatchEvent(new CustomEvent("omm:weekly-result", { detail: JSON.stringify(proof) }));
+    const capture = weeklyCaptures.get(gameState);
+    if (capture?.executing) capture.pending = proof;
+    else emitWeeklyResult(proof, capture);
   }
 
   function advanceStage(gameState) {
@@ -255,6 +321,53 @@ const OMMCore = (() => {
     return true;
   }
 
+  let seedDialog;
+  function openSeedDialog() {
+    if (!hasDOM) return false;
+    if (!seedDialog) {
+      const dialog = document.createElement("dialog");
+      dialog.className = "seed-dialog";
+      dialog.setAttribute("aria-labelledby", "seed-dialog-title");
+      dialog.innerHTML = `<form>
+        <h2 id="seed-dialog-title">Enter Seed</h2>
+        <label>Seed (whole number)<input name="seed" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" required /></label>
+        <p role="status" class="seed-error"></p>
+        <div class="seed-actions"><button type="button" class="seed-cancel">Cancel</button><button type="submit">Play Seed</button></div>
+      </form>`;
+      const form = dialog.querySelector("form");
+      const input = form.elements.namedItem("seed");
+      const error = dialog.querySelector(".seed-error");
+      let priorState;
+      form.addEventListener("submit", event => {
+        event.preventDefault();
+        const seed = Number(input.value);
+        if (!input.value.trim() || !Number.isInteger(seed)) {
+          error.textContent = "Enter a valid whole number.";
+          input.focus();
+          return;
+        }
+        if (state !== priorState) {
+          error.textContent = "The run changed. Close and reopen Seed.";
+          return;
+        }
+        beginRun(seed, "MANUAL");
+        dialog.close();
+      });
+      dialog.querySelector(".seed-cancel").addEventListener("click", () => dialog.close());
+      for (const name of ["keydown", "keyup"]) dialog.addEventListener(name, event => event.stopPropagation());
+      dialog.addEventListener("close", () => { input.value = ""; error.textContent = ""; focusCanvas(); });
+      document.body.append(dialog);
+      seedDialog = { dialog, input, error, capture: () => { priorState = state; } };
+    }
+    if (seedDialog.dialog.open) return true;
+    seedDialog.capture();
+    seedDialog.input.value = "";
+    seedDialog.error.textContent = "";
+    seedDialog.dialog.showModal();
+    seedDialog.input.focus();
+    return true;
+  }
+
   function runCommand(command, value) {
     switch (command) {
       case "restart":
@@ -267,18 +380,7 @@ const OMMCore = (() => {
       case "daily":
         beginRun(Math.floor(Date.now() / 86400000), "DAILY");
         return true;
-      case "manual": {
-        if (!hasDOM) return false;
-        const input = window.prompt("Enter seed (whole number):");
-        if (input === null || input.trim() === "") return false;
-        const seed = Number(input);
-        if (!Number.isInteger(seed)) {
-          window.alert("Invalid seed.");
-          return false;
-        }
-        beginRun(seed, "MANUAL");
-        return true;
-      }
+      case "manual": return openSeedDialog();
       case "settings":
         openSettings();
         return true;
@@ -289,11 +391,11 @@ const OMMCore = (() => {
         const next = order[(order.indexOf(difficulty) + 1) % order.length];
         return setDifficulty(next);
       }
-      case "wall": return activateWallIgnore();
-      case "freeze": return activateFreezeTurn();
-      case "phase": return activatePhaseStep();
-      case "time-start": return beginTimeFreeze();
-      case "time-end": return endTimeFreeze();
+      case "wall": return captureCommand({ type: "ability", name: command }, activateWallIgnore);
+      case "freeze": return captureCommand({ type: "ability", name: command }, activateFreezeTurn);
+      case "phase": return captureCommand({ type: "ability", name: command }, activatePhaseStep);
+      case "time-start": return captureCommand({ type: "ability", name: command }, beginTimeFreeze);
+      case "time-end": return captureCommand({ type: "ability", name: command }, endTimeFreeze);
       default: return false;
     }
   }
@@ -304,6 +406,27 @@ const OMMCore = (() => {
       return Promise.resolve();
     }
     return new Promise((resolve) => setTimeout(resolve, milliseconds));
+  }
+
+  function replayTick(capture, now) {
+    const absolute = Math.floor(now * REPLAY_TICKS_PER_MS);
+    return Number.isSafeInteger(absolute) && Number.isSafeInteger(capture.startTick) ? absolute - capture.startTick : NaN;
+  }
+
+  // The exact original clock sample remains authoritative for live gameplay.
+  // Only the replay clock supplies the recorded second sample to headless execution.
+  function cooldownClock(kind) {
+    if (headlessRuntime && kind === "start" && headlessRuntime.cooldownAt !== undefined) {
+      headlessRuntime.now = headlessRuntime.cooldownAt;
+      headlessRuntime.cooldownAt = undefined;
+    }
+    const now = performanceNow();
+    const capture = state && weeklyCaptures.get(state);
+    if (capture?.executing && capture.sample) {
+      if (capture.sample[kind] !== undefined) capture.issue = "CLOCK_INVALID";
+      capture.sample[kind] = replayTick(capture, now);
+    }
+    return now;
   }
 
   function performanceNow() {
@@ -322,7 +445,7 @@ const OMMCore = (() => {
   }
 
   // Node-only runtime. Sequential isolated runs; canonical movement, AI, rewards and progression.
-  function createHeadlessRun({ seed, difficulty: selectedDifficulty = "standard", settings = DEFAULT_TUNING, inputMs = 1000, enemyPolicy = "baseline", traceEnemyTurns = false } = {}) {
+  function createHeadlessRun({ seed, difficulty: selectedDifficulty = "standard", settings = DEFAULT_TUNING, inputMs = 1000, enemyPolicy = "baseline", traceEnemyTurns = false, clockScale = 1 } = {}) {
     if (hasDOM) throw new Error("Headless runtime is not available in browser play");
     if (headlessRuntime?.busy) throw new Error("A headless command is still resolving");
     if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff || !isDifficulty(selectedDifficulty)) {
@@ -331,6 +454,7 @@ const OMMCore = (() => {
     if (!Number.isInteger(inputMs) || inputMs < 0 || inputMs > 60000) throw new Error("Invalid input pace");
     if (!["baseline", "tactical-v2", "tactical-v3", "tactical-v4"].includes(enemyPolicy)) throw new Error("Invalid enemy policy");
     if (typeof traceEnemyTurns !== "boolean") throw new Error("Invalid enemy trace flag");
+    if (![1, REPLAY_TICKS_PER_MS].includes(clockScale)) throw new Error("Invalid headless clock scale");
     difficulty = selectedDifficulty;
     tuning = sanitizeTuning({ ...DEFAULT_TUNING, ...settings });
     const runtime = { now: 0, pending: null, busy: false, enemyPolicy };
@@ -375,21 +499,27 @@ const OMMCore = (() => {
         if (traceEnemyTurns) runtime.enemyTurn = null;
         let accepted;
         if (action.type === "wait") {
-          if (!Number.isInteger(action.ms) || action.ms < 1 || action.ms > 60000) throw new Error("Invalid wait");
+          if (typeof action.ms !== "number" || !Number.isSafeInteger(action.ms * clockScale) || action.ms < 1 / clockScale || action.ms > 60000) throw new Error("Invalid wait");
           runtime.now += action.ms;
           accepted = true;
         } else {
           runtime.now += inputMs;
+          if (clockScale !== 1 && action.cooldownAt !== undefined) {
+            if (typeof action.cooldownAt !== "number" || !Number.isSafeInteger(action.cooldownAt * clockScale) || action.cooldownAt < runtime.now) throw new Error("Invalid cooldown clock sample");
+            runtime.cooldownAt = action.cooldownAt;
+          }
           if (action.type === "move") accepted = attemptMove(action.dx, action.dy);
           else if (action.type === "ability" && ["wall", "freeze", "phase", "time-start", "time-end"].includes(action.name)) {
             accepted = runCommand(action.name);
           } else throw new Error("Unsupported laboratory action");
         }
         if (runtime.pending) await runtime.pending;
+        if (runtime.cooldownAt !== undefined && accepted) throw new Error("Unused cooldown clock sample");
         if (gameState.inputLocked && !gameState.gameOver) throw new Error("Turn failed to unlock");
         runtime.busy = false;
         return { accepted, state: snapshot(), ...(traceEnemyTurns ? {enemyTurn:runtime.enemyTurn} : {}) };
       } finally {
+        runtime.cooldownAt = undefined;
         runtime.busy = false;
       }
     }
@@ -442,6 +572,8 @@ const OMMCore = (() => {
     chooseRevivalTile,
     initializeState,
     createHeadlessRun,
+    WEEKLY_REPLAY_LIMITS,
+    REPLAY_TICKS_PER_MS,
     boot,
   };
 })();

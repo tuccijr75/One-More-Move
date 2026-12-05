@@ -45,7 +45,7 @@ const OMMMovement = (() => {
     return !gameState.phaseUsed && hasPhaseDestination(gameState, enemyKeys);
   }
 
-  function createMovement({ getState, performanceNow, setStatus, updateHud, playMoveSound, handleDeath, advanceStage, queueTurn, emitEffect = () => {} }) {
+  function createMovement({ getState, performanceNow, setStatus, updateHud, playMoveSound, handleDeath, advanceStage, queueTurn, emitEffect = () => {}, cooldownClock = performanceNow }) {
     function movePlayer(gameState, destination) {
       gameState.player = destination;
       gameState.playerTrail.unshift(posKey(destination));
@@ -128,11 +128,11 @@ const OMMMovement = (() => {
     }
 
     function startGlobalCooldown(gameState) {
-      gameState.rewardCooldownUntil = performanceNow() + GLOBAL_COOLDOWN_MS;
+      gameState.rewardCooldownUntil = cooldownClock("start") + GLOBAL_COOLDOWN_MS;
     }
 
     function abilityReady(gameState) {
-      if (performanceNow() >= gameState.rewardCooldownUntil) return true;
+      if (cooldownClock("ready") >= gameState.rewardCooldownUntil) return true;
       const seconds = Math.ceil((gameState.rewardCooldownUntil - performanceNow()) / 1000);
       setStatus(gameState, `ABILITY COOLDOWN ${seconds}s`, 900);
       return false;

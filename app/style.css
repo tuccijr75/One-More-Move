@@ -447,3 +447,18 @@ input[type="range"] {
 @media (prefers-reduced-motion: reduce) {
   .hud { transition: none; }
 }
+
+.seed-dialog {
+  width: min(400px, calc(100% - 32px));
+  box-sizing: border-box;
+  padding: 20px;
+  background: linear-gradient(180deg, #122b3a, var(--panel-deep));
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+}
+.seed-dialog::backdrop { background: rgb(0 0 0 / 75%); }
+.seed-dialog h2 { margin-top: 0; }
+.seed-dialog label, .seed-dialog input { display: block; }
+.seed-dialog input { box-sizing: border-box; width: 100%; padding: 10px; margin-top: 8px; font-size: 16px; }
+.seed-error { color: var(--text); min-height: 1.4em; }
+.seed-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }

@@ -1,8 +1,9 @@
-const { app, BrowserWindow, ipcMain, safeStorage, shell, clipboard } = require("electron");
+const { app, BrowserWindow, ipcMain, safeStorage, shell, clipboard, dialog } = require("electron");
 const path = require("path");
 const { pathToFileURL } = require("node:url");
 const { createHash, randomUUID } = require("node:crypto");
 const fs = require("node:fs/promises");
+const disk = require("node:fs");
 
 const gamePage = path.join(__dirname, "app", "index.html");
 const weeklyPath = "/v1/weekly-challenge";
@@ -28,6 +29,10 @@ const buildInputs = [
 ].map(name => "app/" + name).concat("main.js");
 let linkedToken;
 let activeWeekly;
+let activeAttempt;
+let activeSession;
+let startingWeekly=false;
+let savingWeekly=false;
 let buildFingerprint;
 
 function fromGame(handler) {
@@ -40,12 +45,15 @@ function fromGame(handler) {
   };
 }
 
-async function weeklyRequest(route, options = {}) {
+function weeklyOrigin() {
   const port = Number(process.env.OMM_WEEKLY_TEST_PORT);
-  const origin = !app.isPackaged && Number.isInteger(port) && port > 0 && port <= 65535
+  return !app.isPackaged && Number.isInteger(port) && port > 0 && port <= 65535
     ? `http://127.0.0.1:${port}`
     : "https://omm-ch-004.michaelrobertucci.workers.dev";
-  const response = await fetch(origin + route, {
+}
+
+async function weeklyRequest(route, options = {}) {
+  const response = await fetch(weeklyOrigin() + route, {
     ...options,
     credentials: "omit",
     redirect: "error",
@@ -75,16 +83,44 @@ async function weeklyToken() {
 }
 
 async function loadWeeklyChallenge() {
-  const response = await weeklyRequest(weeklyPath);
+  let response = await weeklyRequest("/v2/weekly-challenge");
+  if (response.status === 404) response = await weeklyRequest(weeklyPath);
   if (!response.ok) throw new Error("Weekly Challenge is unavailable.");
-  return { ...response.body, linked: Boolean(await weeklyToken()) };
+  const { replayEntry, replayBuild, ...snapshot } = response.body;
+  const rankedEntry = response.status===200 && snapshot.desktopEntry===true && replayEntry===true && replayBuild===await weeklyBuild();
+  return { ...snapshot, replayEntry:rankedEntry, rankedEntry, linked:Boolean(await weeklyToken()) };
 }
 
 async function startWeeklyChallenge() {
-  const snapshot = await loadWeeklyChallenge();
-  if (!snapshot.challenge) return { message: "There is no active weekly challenge." };
-  activeWeekly = { ...snapshot.challenge, runId: randomUUID().replaceAll("-", "") };
-  return { challenge: activeWeekly };
+  if(startingWeekly)return {message:"Weekly request already in progress."};
+  startingWeekly=true;
+  try {
+    const saved=pendingSummary();
+    if(saved.pending||saved.blocked)return {message:"Resolve the saved Weekly result before starting another."};
+    if(!canProtectWeeklySession())return {message:"Secure result storage is unavailable. Ranked play is disabled."};
+    const snapshot = await loadWeeklyChallenge();
+    if (!snapshot.challenge) return { message: "There is no active weekly challenge." };
+    if(snapshot.rankedEntry===true){
+      const token=await weeklyToken();
+      if(!token)return {needsLink:true,message:"Link Windows before starting a ranked challenge."};
+      const response=await weeklyRequest("/v2/weekly-attempt",{method:"POST",
+        headers:{"content-type":"application/json",authorization:"Bearer "+token},
+        body:JSON.stringify({challenge:snapshot.challenge.id,build:await weeklyBuild(),version:app.getVersion()})});
+      if(response.status===401){await invalidateSession(token);return {needsLink:true,message:"Link Windows before starting a ranked challenge."};}
+      const b=response.body,c=b.challenge;
+      if(!response.ok||!c||c.id!==snapshot.challenge.id||c.seed!==snapshot.challenge.seed||
+        c.difficulty!==snapshot.challenge.difficulty||c.kind!==snapshot.challenge.kind||
+        c.targetStage!==snapshot.challenge.targetStage||!/^[a-f0-9]{32}$/.test(b.runId??"")||
+        typeof b.attempt!=="string"||b.attempt.length>1100||!Number.isSafeInteger(b.issuedAt)||
+        !Number.isSafeInteger(b.expiresAt)||b.expiresAt!==snapshot.challenge.closesAt||b.issuedAt>=b.expiresAt)
+        return {message:"Ranked challenge verification is unavailable. Try again; no unverified attempt was started."};
+      activeWeekly={...snapshot.challenge,runId:b.runId};
+      activeAttempt=b.attempt;
+      activeSession=tokenBinding(token);
+      return {challenge:activeWeekly};
+    }
+    return {message:"Ranked entry is unavailable for this Windows build. Your saved result is protected."};
+  } finally {startingWeekly=false;}
 }
 
 async function linkWeekly(code) {
@@ -122,30 +158,159 @@ async function weeklyBuild() {
   return buildFingerprint;
 }
 
-async function submitWeekly(proof) {
-  if (!activeWeekly || !proof || activeWeekly.runId !== proof.runId || activeWeekly.id !== proof.challenge ||
-      activeWeekly.seed !== proof.seed || activeWeekly.difficulty !== proof.difficulty ||
-      typeof proof.board !== "string" || !/^[.#EOP]{100}$/.test(proof.board)) {
-    return { message: "This result does not belong to the current weekly run." };
+async function invalidateSession(token) {
+  if(linkedToken===token){
+    linkedToken=null;
+    await fs.rm(weeklySessionFile(),{force:true});
   }
-  const token = await weeklyToken();
-  if (!token) return { needsLink: true };
-  const { challenge, runId, seed, difficulty, turns, stage, finish, board } = proof;
-  const response = await weeklyRequest("/v1/weekly-submit", {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: "Bearer " + token },
-    body: JSON.stringify({ challenge, runId, seed, difficulty, turns, stage, finish, board,
-      defaultTuning: true, version: app.getVersion(), build: await weeklyBuild() }),
-  });
-  if (response.status === 401) {
-    linkedToken = null;
-    await fs.rm(weeklySessionFile(), { force: true });
-    return { needsLink: true };
-  }
-  const { receipt, message } = response.body;
-  return response.ok && /^[a-f0-9]{32}$/.test(receipt ?? "") ? { receipt } :
-    { message: message ?? "Weekly submissions are unavailable." };
 }
+// One encrypted outbox record, owned by Electron main. No token, signature,
+// or raw command log is returned to the renderer. The exact HTTP body survives
+// app restart and release changes; no automatic send or fallback.
+const journalFile=()=>path.join(app.getPath("userData"),"weekly-pending.bin");
+const maxJournalBytes=131072;
+let volatilePending=null;
+const validId=x=>typeof x==="string"&&/^[a-f0-9]{32}$/.test(x);
+const validHud=h=>h&&typeof h==="object"&&/^OMM-W[0-9]{3,4}$/.test(h.challenge)&&validId(h.runId)&&
+  Number.isInteger(h.seed)&&h.seed>=0&&h.seed<=0xffffffff&&["standard","hard","hardcore"].includes(h.difficulty)&&
+  Number.isSafeInteger(h.turns)&&h.turns>=0&&h.turns<=999999999&&Number.isSafeInteger(h.stage)&&h.stage>=1&&h.stage<=999999999&&
+  ["finished","first-arrival"].includes(h.finish)&&typeof h.board==="string"&&/^[.#EOP]{100}$/.test(h.board)&&
+  h.board.split("P").length===2&&h.defaultTuning===true;
+const tokenBinding=token=>token?createHash("sha256").update("omm-local-session-v1:"+token).digest("hex"):null;
+function validateJournal(j){
+  if(!j||j.schema!==1||!["/v1/weekly-submit","/v2/weekly-submit"].includes(j.route)||
+    typeof j.origin!=="string"||typeof j.body!=="string"||Buffer.byteLength(j.body)>32768||
+    !(j.session===null||/^[a-f0-9]{64}$/.test(j.session)))throw Error("PENDING_INVALID");
+  const b=JSON.parse(j.body),hud=j.route==="/v2/weekly-submit"?b.proof:b;
+  if(!validHud(hud)|| (j.route==="/v2/weekly-submit"&&(typeof b.attempt!=="string"||b.attempt.length>1100)))
+    throw Error("PENDING_INVALID");
+  return hud;
+}
+function readPending(){
+  const file=journalFile();
+  let bytes;
+  try {
+    const info=disk.statSync(file);
+    if(!info.isFile()||info.size>maxJournalBytes)throw Error("PENDING_INVALID");
+    bytes=disk.readFileSync(file);
+  }catch(e){if(e.code==="ENOENT")return null;throw e;}
+  if(!canProtectWeeklySession())throw Error("PENDING_ENCRYPTION");
+  const j=JSON.parse(safeStorage.decryptString(bytes));validateJournal(j);return j;
+}
+function persistPending(j){
+  validateJournal(j);
+  if(!canProtectWeeklySession())throw Error("PENDING_ENCRYPTION");
+  const prior=readPending();
+  if(prior){
+    if(JSON.stringify(prior)!==JSON.stringify(j))throw Error("PENDING_EXISTS");
+    return;
+  }
+  const file=journalFile(),temp=file+"."+randomUUID()+".tmp";
+  const encrypted=safeStorage.encryptString(JSON.stringify(j));
+  if(encrypted.length>maxJournalBytes)throw Error("PENDING_INVALID");
+  disk.mkdirSync(path.dirname(file),{recursive:true});
+  try {
+    const fd=disk.openSync(temp,"wx",0o600);
+    try{disk.writeFileSync(fd,encrypted);disk.fsyncSync(fd);}finally{disk.closeSync(fd);}
+    disk.renameSync(temp,file);
+  }finally{if(disk.existsSync(temp))disk.unlinkSync(temp);}
+}
+function pendingSummary(){
+  try{
+    const j=readPending()||volatilePending;
+    if(!j)return {pending:null};
+    const h=validateJournal(j);
+    return {pending:{challenge:h.challenge,turns:h.turns,stage:h.stage,finish:h.finish},durable:!volatilePending};
+  }catch{return {blocked:true,message:"Saved result cannot be opened. Do not replace it; restore secure storage or explicitly discard it."};}
+}
+async function saveWeekly(proof){
+  savingWeekly=true;
+  try{return await captureWeekly(proof);}finally{savingWeekly=false;}
+}
+async function captureWeekly(proof){
+  if(!activeWeekly||!validHud(proof)||activeWeekly.runId!==proof.runId||activeWeekly.id!==proof.challenge||
+    activeWeekly.seed!==proof.seed||activeWeekly.difficulty!==proof.difficulty||
+    proof.finish!==(activeWeekly.kind==="portal-rush"?"first-arrival":"finished")||
+    (activeWeekly.kind==="portal-rush"&&proof.stage!==activeWeekly.targetStage))return {message:"Result does not belong to the current run."};
+  const {challenge,runId,seed,difficulty,turns,stage,finish,board}=proof;
+  const hud={challenge,runId,seed,difficulty,turns,stage,finish,board,defaultTuning:true};
+  const replay=proof.replay;
+  const trace=proof.replayStatus==="captured"&&replay&&Array.isArray(replay.commands)&&
+    Object.keys(hud).every(k=>hud[k]===replay[k])?replay:{replayVersion:0,...hud};
+  const route=activeAttempt?"/v2/weekly-submit":"/v1/weekly-submit";
+  let body=activeAttempt?JSON.stringify({attempt:activeAttempt,proof:trace}):
+    JSON.stringify({...hud,version:app.getVersion(),build:await weeklyBuild()});
+  if(Buffer.byteLength(body)>32768){
+    // Hold via unsupported replay, not a truncated or fabricated replay.
+    body=JSON.stringify({attempt:activeAttempt,proof:{replayVersion:0,...hud}});
+  }
+  const j={schema:1,origin:weeklyOrigin(),route,body,session:activeSession};
+  try{
+    const prior=readPending()||volatilePending;
+    if(prior&&JSON.stringify(prior)!==JSON.stringify(j))return {message:"An earlier unsent result is protected. Resolve it first.",...pendingSummary()};
+    volatilePending=j;persistPending(j);volatilePending=null;
+    return pendingSummary();
+  }catch{return {...pendingSummary(),message:"Secure save failed. Keep this application open and retry saving; no submission was sent."};}
+}
+async function submitWeekly(){
+  let j;
+  try{
+    j=readPending()||volatilePending;
+    if(!j)return {message:"No saved run is available."};
+    if(volatilePending){persistPending(j);volatilePending=null;}
+    validateJournal(j);
+  }catch{return {message:"Secure pending storage is unavailable. Your saved result was not replaced."};}
+  if(j.origin!==weeklyOrigin())return {message:"Saved result belongs to another service environment. Restore that environment before retrying."};
+  const token=await weeklyToken();
+  if(!token)return {needsLink:true};
+  // Legacy HUD-only intake cannot authenticate a prior session; do not
+  // transfer an originally linked result to a different account.
+  if(j.route==="/v1/weekly-submit"&&j.session&&j.session!==tokenBinding(token))
+    return {message:"Your account link changed. Saved result retained; seek exception review."};
+  const response=await weeklyRequest(j.route,{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+token},body:j.body});
+  if(response.status===401){await invalidateSession(token);return {needsLink:true};}
+  const r=response.body;
+  if(response.ok&&validId(r.receipt)&&(j.route==="/v1/weekly-submit"||["approved","needs_evidence","pending","rejected","withdrawn"].includes(r.status))){
+    const p=r.personalRank;
+    const personalRank=p&&Number.isSafeInteger(p.rank)&&p.rank>0&&Number.isSafeInteger(p.score)&&p.score>=0&&
+      ["Stage","Turns"].includes(p.unit)?{rank:p.rank,score:p.score,unit:p.unit}:null;
+    // Delete only after a trusted committed receipt, never on an error.
+    try{disk.unlinkSync(journalFile());}catch(e){if(e.code!=="ENOENT")return {message:"Receipt committed; local cleanup failed. Retry to recover the same receipt."};}
+    volatilePending=null;activeWeekly=null;activeAttempt=null;activeSession=null;
+    return {receipt:r.receipt,status:r.status,personalRank};
+  }
+  const messages={ATTEMPT_RELINKED:"Your account link changed. Result retained; contact support for exception review.",
+    NATIVE_WINDOW:"The challenge window has closed. Result retained; check your private submissions.",
+    NATIVE_RECEIPT_UNAVAILABLE:"This attempt conflicts with an existing submission. Check your private submissions.",
+    RESULT_MISMATCH:"Replay does not match the reported result. No ranked entry was created.",
+    DESKTOP_LIMIT:"Request limit reached. Your result is retained; try again shortly."};
+  return {message:messages[r.reason]??r.message??"Replay submission unavailable. Your result is retained; retry or seek exception review."};
+}
+async function copyPending(){
+  const j=readPending()||volatilePending;if(!j)return {ok:false};
+  const h=validateJournal(j);
+  // Only the existing HUD fields. Never copy the signed attempt, session,
+  // commands or local identity. This is an unverified aid, not a receipt.
+  const text=["One More Move - UNVERIFIED local exception summary",h.challenge,"Seed "+h.seed,
+    h.difficulty,h.turns+" turns / stage "+h.stage,h.finish,"Default tuning",
+    ...h.board.match(/.{10}/g),"Check /omm-status privately before requesting staff review. This summary is not verified evidence or a submission."].join("\n");
+  clipboard.writeText(text);return {ok:true};
+}
+async function discardPending(){
+  const state=pendingSummary();if(!state.pending&&!state.blocked)return {discarded:false};
+  const result=await dialog.showMessageBox({type:"warning",buttons:["Keep saved result","Discard saved result"],defaultId:0,cancelId:0,
+    title:"Discard Weekly result?",message:"This deletes the local unsent result. It cannot be recovered from this device.",
+    detail:"Any already committed server entry is unchanged. Check your private submissions before discarding."});
+  if(result.response!==1)return {discarded:false};
+  try{disk.unlinkSync(journalFile());}catch(e){if(e.code!=="ENOENT")throw e;}
+  volatilePending=null;activeWeekly=null;activeAttempt=null;activeSession=null;
+  return {discarded:true};
+}
+// Serialize pairing, start, capture, receipt recovery and explicit discard.
+let weeklyQueue=Promise.resolve();
+function serial(handler){return (...args)=>{
+  const job=weeklyQueue.then(()=>handler(...args));weeklyQueue=job.catch(()=>{});return job;
+};}
 
 function createWindow() {
   const win = new BrowserWindow({
@@ -162,16 +327,22 @@ function createWindow() {
 
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", event => event.preventDefault());
+  win.on("close",event=>{if(volatilePending||savingWeekly){event.preventDefault();}});
   win.loadFile(gamePage);
 }
 
 ipcMain.handle("omm:weekly-discord", fromGame(discordAction));
 ipcMain.handle("omm:weekly-challenge", fromGame(loadWeeklyChallenge));
-ipcMain.handle("omm:weekly-start", fromGame(startWeeklyChallenge));
-ipcMain.handle("omm:weekly-link", fromGame(linkWeekly));
-ipcMain.handle("omm:weekly-submit", fromGame(submitWeekly));
+ipcMain.handle("omm:weekly-start", fromGame(serial(startWeeklyChallenge)));
+ipcMain.handle("omm:weekly-link", fromGame(serial(linkWeekly)));
+ipcMain.handle("omm:weekly-save", fromGame(serial(saveWeekly)));
+ipcMain.handle("omm:weekly-pending", fromGame(serial(pendingSummary)));
+ipcMain.handle("omm:weekly-submit", fromGame(serial(submitWeekly)));
+ipcMain.handle("omm:weekly-copy-pending", fromGame(serial(copyPending)));
+ipcMain.handle("omm:weekly-discard", fromGame(serial(discardPending)));
 
 app.whenReady().then(() => {
+  if(!app.requestSingleInstanceLock()){app.quit();return;}
   createWindow();
 
   app.on("activate", () => {
