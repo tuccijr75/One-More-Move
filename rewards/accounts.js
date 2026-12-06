@@ -55,13 +55,15 @@ function issuerContract(config) {
  const seal=hash(JSON.stringify([1,config.issuer,config.audience,config.scope,config.keyId,config.publicKey.export({type:"spki",format:"der"}).toString("hex")]));
  return {verifier,seal};
 }
-function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger}) {
+function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements=false}) {
  const need=requireThat;
  const one=(q,...v)=>db.prepare(q).get(...v);
  const run=(q,...v)=>db.prepare(q).run(...v);
  // Trusted fixture clock. Refuse times below the last committed clock floor.
  // Bounds are test defaults, not approved production retention/session policy.
  function time(){
+  // A connection opened before a schema upgrade must not bypass new guards.
+  need(one("PRAGMA user_version").user_version===(fixtureEntitlements?4:3),"AUTH_SCHEMA_CHANGED");
   const now=clock();
   need(Number.isSafeInteger(now)&&now>0&&now<=Number.MAX_SAFE_INTEGER-ABS_MS,"AUTH_CLOCK");
   const floor=one("SELECT clock_floor FROM reward_auth_config WHERE singleton=1");
@@ -93,6 +95,7 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger}) {
    need(saved&&saved.consumed===null&&saved.expires>now&&saved.proof_hash===hash(input.browserProof),"CHALLENGE_UNAVAILABLE");
    const verified=issuer.verifier.verifyLink(input.envelope,{challenge:input.challenge,browserProofHash:saved.proof_hash,expiresAt:saved.expires},now);
    need(!one("SELECT 1 FROM reward_link_event WHERE event_id=?",verified.eventId),"LINK_REPLAY");
+   if(fixtureEntitlements)need(!one("SELECT 1 FROM reward_final_event WHERE event_id=?",verified.eventId),"EVENT_CONFLICT");
    let a=one("SELECT * FROM reward_account WHERE subject=?",verified.subject);
    if(!a){
     const id="test-"+rand(16);
@@ -150,6 +153,6 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger}) {
    return {held:true};
   });
  }
- return {api:Object.freeze({issueChallenge,completeLink,wallet,purchase,recover,history,availableInventory,rotate,logout,revokeAll}),holdFixture};
+ return {api:Object.freeze({issueChallenge,completeLink,wallet,purchase,recover,history,availableInventory,rotate,logout,revokeAll}),holdFixture,time};
 }
 module.exports=Object.freeze({ACCOUNT_DDL,issuerContract,attachAccounts});
