@@ -1,0 +1,93 @@
+"use strict";
+// RWD-007: offline verifier and in-memory admission reference, synthetic only.
+// No live keys, network, account creation, session issuance or grant authority.
+const {KeyObject,verify,createHash}=require("node:crypto");
+const ID=/^fixture-[a-z0-9-]{1,80}$/;
+const SUBJECT=/^fixture-sub-[a-f0-9]{64}$/;
+const HASH=/^[a-f0-9]{64}$/;
+const PURPOSE_LINK="link";
+const PURPOSE_FINAL="final";
+const MAX_BODY=256*1024, MAX_ROWS=512, MAX_TTL=600000;
+class AssertionError extends Error{
+ constructor(code){super(code);this.name="AssertionError";this.code=code;}
+}
+const need=(ok,code)=>{if(!ok)throw new AssertionError(code)};
+const match=(x,p)=>typeof x==="string"&&p.test(x);
+const int=(x,a,b)=>Number.isSafeInteger(x)&&x>=a&&x<=b;
+const exact=(x,keys)=>x!==null&&typeof x==="object"&&!Array.isArray(x)&&Object.keys(x).length===keys.length&&keys.every(k=>Object.hasOwn(x,k));
+const digest=x=>createHash("sha256").update(x,"utf8").digest("hex");
+const deepFreeze=x=>{if(x&&typeof x==="object"){for(const v of Object.values(x))deepFreeze(v);Object.freeze(x)}return x};
+const common=["version","environment","issuer","audience","keyId","purpose","scope","eventId","issuedAt","expiresAt"];
+function awardReference(scope,slot,subject){
+ need(match(scope,ID)&&int(slot,1,5200)&&match(subject,SUBJECT),"AWARD_REFERENCE");
+ return "fixture-award-"+digest(JSON.stringify(["weekly-award-v1",scope,slot,subject]));
+}
+function createFixtureVerifier(config){
+ need(exact(config,["issuer","audience","scope","keyId","publicKey"]),"CONFIG");
+ const {issuer,audience,scope,keyId,publicKey}=config;
+ need([issuer,audience,scope,keyId].every(x=>match(x,ID))&&publicKey instanceof KeyObject&&publicKey.type==="public"&&publicKey.asymmetricKeyType==="ed25519","CONFIG");
+ function authenticate(envelope,purpose,now,fields){
+  need(int(now,1,Number.MAX_SAFE_INTEGER),"CLOCK");
+  need(exact(envelope,["body","signature"])&&typeof envelope.body==="string"&&envelope.body.isWellFormed()&&Buffer.byteLength(envelope.body,"utf8")<=MAX_BODY&&typeof envelope.signature==="string"&&/^[a-f0-9]{128}$/.test(envelope.signature),"ENVELOPE");
+  const {body,signature}=envelope;
+  need(verify(null,Buffer.from(body,"utf8"),publicKey,Buffer.from(signature,"hex")),"SIGNATURE");
+  let a;try{a=JSON.parse(body)}catch{throw new AssertionError("ENCODING")}
+  // Exact compact JSON round trip rejects duplicate keys, noncanonical numeric
+  // encodings, extra whitespace and lossy encoding. Signature covers all bytes.
+  need(JSON.stringify(a)===body,"ENCODING");
+  need(exact(a,[...common,...fields])&&a.version===1&&a.environment==="fixture"&&a.issuer===issuer&&a.audience===audience&&a.scope===scope&&a.keyId===keyId&&a.purpose===purpose&&match(a.eventId,ID),"ASSERTION_SCOPE");
+  need(int(a.issuedAt,1,now)&&int(a.expiresAt,now+1,Number.MAX_SAFE_INTEGER)&&a.expiresAt-a.issuedAt<=MAX_TTL,"ASSERTION_TIME");
+  return a;
+ }
+ function verifyLink(envelope,expected,now){
+  // expected originates from the trusted fixture challenge lookup, NOT the
+  // signed assertion itself or unvalidated request parameters.
+  need(exact(expected,["challenge","browserProofHash","expiresAt"])&&match(expected.challenge,ID)&&match(expected.browserProofHash,HASH)&&int(expected.expiresAt,now+1,Number.MAX_SAFE_INTEGER),"CHALLENGE");
+  const a=authenticate(envelope,PURPOSE_LINK,now,["challenge","browserProofHash","subject"]);
+  need(a.challenge===expected.challenge&&a.browserProofHash===expected.browserProofHash&&a.expiresAt<=expected.expiresAt&&match(a.subject,SUBJECT),"LINK_BINDING");
+  return deepFreeze({kind:"link",scope,subject:a.subject,eventId:a.eventId,challenge:a.challenge,expiresAt:a.expiresAt,digest:digest(envelope.body)});
+ }
+ function verifyFinal(envelope,expected,now){
+  // A separate trusted fresh source attestation is required. These booleans
+  // are not accepted from clients. Fixture callers simulate that authority.
+  need(exact(expected,["slot","revision","sequence","sourceDigest","publicationEvent","rowCount","closed","reconciled","current","published"])&&expected.closed===true&&expected.reconciled===true&&expected.current===true&&expected.published===true,"SOURCE_NOT_READY");
+  const a=authenticate(envelope,PURPOSE_FINAL,now,["slot","revision","sequence","sourceDigest","publicationEvent","rowCount","rows"]);
+  need(int(a.slot,1,5200)&&int(a.revision,1,Number.MAX_SAFE_INTEGER)&&int(a.sequence,0,Number.MAX_SAFE_INTEGER)&&match(a.sourceDigest,HASH)&&a.publicationEvent==="result:"+a.slot+":"+a.revision&&int(a.rowCount,0,MAX_ROWS)&&Array.isArray(a.rows)&&a.rows.length===a.rowCount,"FINAL_SHAPE");
+  for(const k of ["slot","revision","sequence","sourceDigest","publicationEvent","rowCount"])need(a[k]===expected[k],"SOURCE_DRIFT");
+  const subjects=new Set(),refs=new Set();let rank=0;
+  for(let i=0;i<a.rows.length;i++){
+   const r=a.rows[i];
+   need(r&&int(r.rank,1,i+1)&&(r.rank===rank||r.rank===i+1),"RANK_SEQUENCE");rank=r.rank;
+   if(r.kind==="eligible"){
+    need(exact(r,["kind","rank","subject","awardRef"])&&match(r.subject,SUBJECT)&&r.awardRef===awardReference(scope,a.slot,r.subject)&&!subjects.has(r.subject)&&!refs.has(r.awardRef),"RECIPIENT");
+    subjects.add(r.subject);refs.add(r.awardRef);
+   }else{
+    need(exact(r,["kind","rank","holdRef","reason"])&&r.kind==="held"&&match(r.holdRef,/^fixture-hold-[a-f0-9]{64}$/)&&["DETACHED","ERASED","UNRESOLVED"].includes(r.reason)&&!refs.has(r.holdRef),"HELD_RECIPIENT");
+    refs.add(r.holdRef);
+   }
+  }
+  const manifestDigest=digest(JSON.stringify([1,scope,a.slot,a.revision,a.sequence,a.sourceDigest,a.publicationEvent,a.rowCount,a.rows]));
+  return deepFreeze({kind:"final",scope,eventId:a.eventId,slot:a.slot,revision:a.revision,sequence:a.sequence,sourceDigest:a.sourceDigest,publicationEvent:a.publicationEvent,rowCount:a.rowCount,eligible:subjects.size,held:a.rowCount-subjects.size,rows:a.rows,manifestDigest,assertionDigest:digest(envelope.body)});
+ }
+ return Object.freeze({verifyLink,verifyFinal});
+}
+// Synchronous fixture-only admission. Not a durable store and not proof of
+// production crash/concurrency behavior; no grant or account side effects.
+function createFixtureAdmission(verifier){
+ const events=new Map(),challenges=new Set(),latest=new Map();
+ function link(envelope,expected,now){
+  const r=verifier.verifyLink(envelope,expected,now);
+  need(!events.has(r.eventId)&&!challenges.has(r.challenge),"REPLAY");
+  events.set(r.eventId,r.digest);challenges.add(r.challenge);return r;
+ }
+ function final(envelope,expected,now){
+  const r=verifier.verifyFinal(envelope,expected,now),old=latest.get(r.slot),seen=events.get(r.eventId);
+  need(!seen||seen===r.assertionDigest,"EVENT_CONFLICT");
+  need(!old||r.revision>=old.revision,"STALE_REVISION");
+  if(old&&r.revision===old.revision){need(r.manifestDigest===old.manifestDigest,"REVISION_CONFLICT");events.set(r.eventId,r.assertionDigest);return old;}
+  if(old)need(r.sequence>=old.sequence,"STALE_SEQUENCE");
+  events.set(r.eventId,r.assertionDigest);latest.set(r.slot,r);return r;
+ }
+ return Object.freeze({link,final});
+}
+module.exports=Object.freeze({createFixtureVerifier,createFixtureAdmission,awardReference,AssertionError});
