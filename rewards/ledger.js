@@ -11,6 +11,8 @@ const OP = /^op-[a-z0-9-]{1,80}$/;
 const AWARD = /^fixture-[a-z0-9-]{1,80}$/;
 const SCHEMA = 2;
 const {RUN_DDL,attachRuns}=require("./runs.js");
+const {ACCOUNT_DDL,issuerContract,attachAccounts}=require("./accounts.js");
+const AUTH_SCHEMA=3;
 const APP_ID = 0x4f4d4d52;
 class LedgerError extends Error {
   constructor(code) { super(code); this.name="LedgerError"; this.code=code; }
@@ -47,14 +49,21 @@ CREATE TRIGGER reward_no_delete BEFORE DELETE ON reward_journal
 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 `;
 
-function openLedger(filename,{busyMs=1000}={}) {
+function openLedger(filename,{busyMs=1000,fixtureIssuer=null,clock=Date.now}={}) {
   requireThat(typeof filename==="string"&&filename.length>0,"BAD_DATABASE");
   requireThat(integer(busyMs,0,5000),"BAD_TIMEOUT");
+  requireThat(typeof clock==="function","BAD_CLOCK");
+  const issuer=fixtureIssuer===null?null:issuerContract(fixtureIssuer);
   const db=new DatabaseSync(filename);
+  let outer=null;
   function tx(write,fn) {
+    // Trusted internal adapter calls join the authorization transaction.
+    if(outer!==null){requireThat(!write||outer,"TRANSACTION_MODE");return fn();}
     db.exec(write?"BEGIN IMMEDIATE":"BEGIN");
+    outer=write;
     try { const result=fn(); db.exec("COMMIT"); return result; }
     catch(error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
+    finally {outer=null;}
   }
   try {
     db.exec("PRAGMA busy_timeout="+busyMs+"; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;");
@@ -66,7 +75,7 @@ function openLedger(filename,{busyMs=1000}={}) {
         db.exec(DDL+RUN_DDL);
         db.exec("PRAGMA application_id="+APP_ID+"; PRAGMA user_version="+SCHEMA);
       } else {
-        requireThat(app===APP_ID&&(version===1||version===SCHEMA),"WRONG_DATABASE");
+        requireThat(app===APP_ID&&(version===1||version===SCHEMA||(issuer&&version===AUTH_SCHEMA)),"WRONG_DATABASE");
         if(version===1) {
           // Check the exact old schema before upgrading; unrelated or altered
           // databases must not be migrated by the synthetic adapter.
@@ -78,6 +87,22 @@ function openLedger(filename,{busyMs=1000}={}) {
           } finally {expected.close();}
           db.exec(RUN_DDL);
           db.exec("PRAGMA user_version="+SCHEMA);
+        }
+      }
+      if(issuer){
+        const current=db.prepare("PRAGMA user_version").get().user_version;
+        const expected=new DatabaseSync(":memory:");
+        const query="SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name";
+        try{
+          expected.exec(DDL+RUN_DDL+(current===AUTH_SCHEMA?ACCOUNT_DDL:""));
+          requireThat(JSON.stringify(db.prepare(query).all())===JSON.stringify(expected.prepare(query).all()),"WRONG_DATABASE");
+        }finally{expected.close()}
+        if(current===SCHEMA){
+          db.exec(ACCOUNT_DDL);
+          db.prepare("INSERT INTO reward_auth_config VALUES(1,?,0)").run(issuer.seal);
+          db.exec("PRAGMA user_version="+AUTH_SCHEMA);
+        }else{
+          requireThat(current===AUTH_SCHEMA&&db.prepare("SELECT seal FROM reward_auth_config WHERE singleton=1").get()?.seal===issuer.seal,"ISSUER_MISMATCH");
         }
       }
     });
@@ -164,6 +189,12 @@ function openLedger(filename,{busyMs=1000}={}) {
     checkAccount(account);requireThat(integer(after,0,Number.MAX_SAFE_INTEGER)&&integer(limit,1,100),"BAD_PAGE");
     return historyRows.all(account,after,limit).map(receipt);
   }
-  return Object.freeze({grantFixture,purchase,wallet,recover,history,reserveFixture:runs.reserveFixture,commitFixture:runs.commitFixture,runState:runs.runState,availableInventory:runs.availableInventory,close:()=>db.close()});
+  const ledger={grantFixture,purchase,wallet,recover,history,reserveFixture:runs.reserveFixture,commitFixture:runs.commitFixture,runState:runs.runState,availableInventory:runs.availableInventory,close:()=>db.close()};
+  if(issuer){
+    const accounts=attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger});
+    ledger.accounts=accounts.api;
+    ledger.holdAccountFixture=accounts.holdFixture;
+  }
+  return Object.freeze(ledger);
 }
 module.exports=Object.freeze({openLedger,LedgerError,LIMITS});
