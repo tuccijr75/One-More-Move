@@ -1,0 +1,9 @@
+.omm-wallet{box-sizing:border-box;max-width:40rem;margin:0 auto;padding:1rem;color:#f4f4f4;background:#151515;font:inherit;border:1px solid #555;border-radius:.5rem}
+.omm-wallet h2,.omm-wallet h3{margin:.25rem 0 .75rem}
+.omm-wallet-balance{font-size:2rem;font-weight:700;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.omm-wallet-history{padding-left:1.5rem;overflow-wrap:anywhere}
+.omm-wallet-history li{padding:.65rem 0;border-bottom:1px solid #555}
+.omm-wallet-actions{display:flex;flex-wrap:wrap;gap:.5rem}
+.omm-wallet button{min-height:44px;padding:.5rem .8rem;color:#fff;background:#292929;border:1px solid #aaa;border-radius:.25rem;font:inherit;cursor:pointer}
+.omm-wallet button:focus-visible{outline:3px solid #fff;outline-offset:3px}
+.omm-wallet button:disabled{opacity:.55;cursor:default}

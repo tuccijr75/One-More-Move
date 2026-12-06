@@ -39,3 +39,17 @@ ONB/RWD joint gate: verify one stable association through normal/major update, a
 Open: ONB authoritative source/version and identity association protocol, permission/retention/erasure and token renewal, pending entitlement display API, active-run discovery and allocation, durable checkpoint format and resource bounds, competitive client delivery and packaging. No live integration, CH004/Relay change, trust expansion, spending, production migration, main merge or publication.
 
 Next: RWD-010C isolated wallet and transaction history using synthetic authenticated adapter; source-only files and executable tests, no ranked inputs. Record exact checks before moving to shop.
+
+
+## RWD-010C implementation receipt and explicit reward gate
+Read-only wallet controller and DOM mount are in rewards/ui/wallet.js and wallet.css, trusted fixture adapter in access.js. No standalone login, network, persistence or packaged navigation. Caller must replace the adapter on identity/session change, including renewal. Recovery references come from a trusted account-bound coordinator (not a user text input); durable pending references and purchase execution belong to RWD-010D. Use current wallet balance, not historical receipt balance. Default page size 25, ascending sequence pagination; full page can be followed by empty page. Separate wallet/history calls are not an atomic read. No claim of production UI or actual device acceptance.
+
+Required reward gate (Node with built-in SQLite):
+
+```sh
+node --test tests/ledger.test.js tests/rewards.test.js tests/runs.test.js tests/assertions.test.js tests/accounts.test.js tests/entitlements.test.js tests/settlement.test.js tests/ascension.test.js tests/wallet.test.js
+```
+
+Require exit 0, zero skipped, both legacy script internal summaries and all individual Node tests. Current 170 distinct cases; TAP reports 130 entries because the two legacy files report as wrappers. Also retain full npm run check and npm run refactor:check on complete checkout for integration/release. See docs/REWARDS.md RWD-010C for exact evidence and limitations.
+
+ONB coordination readback: 2c1d8f44b07da5d2f9d3bfdee325cf8b1d57dcee records owner-approved shared identity boundary in docs/REWARD-ACCOUNTS.md; it changed only that document during wallet qualification. Preserve it as governing shared requirement: ONB identity issuer, CH004 competition-result authority, distinct RWD service authorization. No production anchor/transport approval. Wallet code and all verified dependency blobs unchanged; no identity logic added. Commit reapplied onto this exact parent without rewriting branch history.
