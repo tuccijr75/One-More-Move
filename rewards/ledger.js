@@ -15,6 +15,8 @@ const {ACCOUNT_DDL,issuerContract,attachAccounts}=require("./accounts.js");
 const AUTH_SCHEMA=3;
 const {FINAL_DDL,attachEntitlements}=require("./entitlements.js");
 const FINAL_SCHEMA=4;
+const {SETTLEMENT_DDL,attachSettlement}=require("./settlement.js");
+const SETTLEMENT_SCHEMA=5;
 const APP_ID = 0x4f4d4d52;
 class LedgerError extends Error {
   constructor(code) { super(code); this.name="LedgerError"; this.code=code; }
@@ -51,12 +53,13 @@ CREATE TRIGGER reward_no_delete BEFORE DELETE ON reward_journal
 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 `;
 
-function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements=false,clock=Date.now}={}) {
+function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements=false,fixtureSettlement=false,clock=Date.now}={}) {
   requireThat(typeof filename==="string"&&filename.length>0,"BAD_DATABASE");
   requireThat(integer(busyMs,0,5000),"BAD_TIMEOUT");
   requireThat(typeof clock==="function","BAD_CLOCK");
   const issuer=fixtureIssuer===null?null:issuerContract(fixtureIssuer);
   requireThat(typeof fixtureEntitlements==="boolean"&&(!fixtureEntitlements||issuer),"FIXTURE_ISSUER_REQUIRED");
+  requireThat(typeof fixtureSettlement==="boolean"&&(!fixtureSettlement||fixtureEntitlements),"FIXTURE_ENTITLEMENTS_REQUIRED");
   const db=new DatabaseSync(filename);
   let outer=null;
   function tx(write,fn) {
@@ -78,7 +81,7 @@ function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements
         db.exec(DDL+RUN_DDL);
         db.exec("PRAGMA application_id="+APP_ID+"; PRAGMA user_version="+SCHEMA);
       } else {
-        requireThat(app===APP_ID&&(version===1||version===SCHEMA||(issuer&&version===AUTH_SCHEMA)||(fixtureEntitlements&&version===FINAL_SCHEMA)),"WRONG_DATABASE");
+        requireThat(app===APP_ID&&(version===1||version===SCHEMA||(issuer&&version===AUTH_SCHEMA)||(fixtureEntitlements&&version===FINAL_SCHEMA)||(fixtureSettlement&&version===SETTLEMENT_SCHEMA)),"WRONG_DATABASE");
         if(version===1) {
           // Check the exact old schema before upgrading; unrelated or altered
           // databases must not be migrated by the synthetic adapter.
@@ -97,7 +100,7 @@ function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements
         const expected=new DatabaseSync(":memory:");
         const query="SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name";
         try{
-          expected.exec(DDL+RUN_DDL+(current>=AUTH_SCHEMA?ACCOUNT_DDL:"")+(current===FINAL_SCHEMA?FINAL_DDL:""));
+          expected.exec(DDL+RUN_DDL+(current>=AUTH_SCHEMA?ACCOUNT_DDL:"")+(current>=FINAL_SCHEMA?FINAL_DDL:"")+(current===SETTLEMENT_SCHEMA?SETTLEMENT_DDL:""));
           requireThat(JSON.stringify(db.prepare(query).all())===JSON.stringify(expected.prepare(query).all()),"WRONG_DATABASE");
         }finally{expected.close()}
         if(current===SCHEMA){
@@ -105,11 +108,15 @@ function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements
           db.prepare("INSERT INTO reward_auth_config VALUES(1,?,0)").run(issuer.seal);
           db.exec("PRAGMA user_version="+AUTH_SCHEMA);
         }else{
-          requireThat((current===AUTH_SCHEMA||current===FINAL_SCHEMA)&&db.prepare("SELECT seal FROM reward_auth_config WHERE singleton=1").get()?.seal===issuer.seal,"ISSUER_MISMATCH");
+          requireThat((current===AUTH_SCHEMA||current===FINAL_SCHEMA||current===SETTLEMENT_SCHEMA)&&db.prepare("SELECT seal FROM reward_auth_config WHERE singleton=1").get()?.seal===issuer.seal,"ISSUER_MISMATCH");
         }
-        if(fixtureEntitlements&&current!==FINAL_SCHEMA){
+        if(fixtureEntitlements&&current<FINAL_SCHEMA){
           db.exec(FINAL_DDL);
           db.exec("PRAGMA user_version="+FINAL_SCHEMA);
+        }
+        if(fixtureSettlement&&current<SETTLEMENT_SCHEMA){
+          db.exec(SETTLEMENT_DDL);
+          db.exec("PRAGMA user_version="+SETTLEMENT_SCHEMA);
         }
       }
     });
@@ -198,10 +205,11 @@ function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements
   }
   const ledger={grantFixture,purchase,wallet,recover,history,reserveFixture:runs.reserveFixture,commitFixture:runs.commitFixture,runState:runs.runState,availableInventory:runs.availableInventory,close:()=>db.close()};
   if(issuer){
-    const accounts=attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements});
+    const accounts=attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements,fixtureSettlement});
     ledger.accounts=accounts.api;
     ledger.holdAccountFixture=accounts.holdFixture;
     if(fixtureEntitlements)ledger.entitlements=attachEntitlements({db,tx,issuer,time:accounts.time,requireThat,exact,integer});
+    if(fixtureSettlement)ledger.settlement=attachSettlement({db,tx,entitlements:ledger.entitlements,time:accounts.time,grantFixture,requireThat,exact});
   }
   return Object.freeze(ledger);
 }

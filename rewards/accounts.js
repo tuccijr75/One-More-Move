@@ -55,7 +55,7 @@ function issuerContract(config) {
  const seal=hash(JSON.stringify([1,config.issuer,config.audience,config.scope,config.keyId,config.publicKey.export({type:"spki",format:"der"}).toString("hex")]));
  return {verifier,seal};
 }
-function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements=false}) {
+function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements=false,fixtureSettlement=false}) {
  const need=requireThat;
  const one=(q,...v)=>db.prepare(q).get(...v);
  const run=(q,...v)=>db.prepare(q).run(...v);
@@ -63,7 +63,7 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
  // Bounds are test defaults, not approved production retention/session policy.
  function time(){
   // A connection opened before a schema upgrade must not bypass new guards.
-  need(one("PRAGMA user_version").user_version===(fixtureEntitlements?4:3),"AUTH_SCHEMA_CHANGED");
+  need(one("PRAGMA user_version").user_version===(fixtureSettlement?5:fixtureEntitlements?4:3),"AUTH_SCHEMA_CHANGED");
   const now=clock();
   need(Number.isSafeInteger(now)&&now>0&&now<=Number.MAX_SAFE_INTEGER-ABS_MS,"AUTH_CLOCK");
   const floor=one("SELECT clock_floor FROM reward_auth_config WHERE singleton=1");
