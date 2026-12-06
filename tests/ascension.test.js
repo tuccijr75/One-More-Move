@@ -242,3 +242,77 @@ test("discovery samples server clock without changing revision, charges or Focus
  f.at(6*60*60*1000+1);v=f.l.ascension.discover(x.token);a.equal(v.timing.fixtureLimitReached,true);
  f.l.accounts.logout(x.token);a.throws(()=>f.l.ascension.discover(x.token),e=>e.code==="SESSION_UNAVAILABLE");
 });
+
+const {openPurchaseJournal}=require("../rewards/ui/shop-access.js");
+function localJournal(t,f){const dir=fs.mkdtempSync(path.join(os.tmpdir(),"omm-asc-pending-")),filename=path.join(dir,"pending.db"),handles=[];
+ const open=()=>{const j=openPurchaseJournal(filename);handles.push(j);return j};
+ t.after(()=>{for(const j of handles)j.close();fs.rmSync(dir,{recursive:true,force:true})});return {filename,open,j:open()}}
+const entry={seed:777,difficulty:"standard",loadout:itemLoad("demolition")};
+const wire=(r,action)=>({runId:r.runId,expectedRevision:r.revision,expectedDigest:r.digest,action});
+test("E2 local start persists offline and reconnect automatically dispatches exact request",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const s=localJournal(t,f),b=s.j.bindAscension(f.l.accounts,f.l.ascension,x.token);
+ a.deepEqual(await b.start(entry),{outcome:"pending",pending:{kind:"start"}});
+ a.equal(f.l.ascension.discover(x.token),null);
+ a.throws(()=>b.start(entry),e=>e.code==="PENDING_ASCENSION");
+ s.j.close();const fresh=link(f),c=s.open().bindAscension(f.l.accounts,f.l.ascension,fresh.token);
+ const out=await c.setConnected(true);a.equal(out.outcome,"confirmed");a.equal(out.current.run.runId,1);a.equal(Object.hasOwn(out.current.run,"operationId"),false);a.equal(c.pending(),null);
+ a.equal((await c.setConnected(true)).outcome,"none");a.deepEqual(f.l.accounts.availableInventory(fresh.token),{});
+});
+test("E2 committed command lost response recovers after restart without duplicate consumption",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const s=localJournal(t,f),r=await begin(f,x);
+ let exactRequest;const lost={...f.l.ascension,async command(token,input){exactRequest=structuredClone(input);await f.l.ascension.command(token,input);throw Error("lost response")}};
+ const b=s.j.bindAscension(f.l.accounts,lost,x.token);await b.setConnected(true);
+ a.equal((await b.command(wire(r,reward(1,{position:asTile(r.state.walls[0])})))).outcome,"pending");
+ a.deepEqual(f.l.accounts.wallet(x.token).inventory,{});s.j.close();
+ const fresh=link(f),retry={...f.l.ascension,command(token,input){a.deepEqual(input,exactRequest);return f.l.ascension.command(token,input)}};
+ const c=s.open().bindAscension(f.l.accounts,retry,fresh.token),out=await c.setConnected(true);
+ a.equal(out.outcome,"confirmed");a.equal(out.latest.revision,2);a.equal(out.latest.slots[1].remaining,0);a.equal(c.pending(),null);
+ a.deepEqual(f.l.accounts.wallet(fresh.token).inventory,{});
+});
+test("E2 pending scope, conflicting revision and purchase exclusion",async t=>{
+ const f=setup(t),x=link(f),y=link(f,2);equip(f,x,["demolition"]);equip(f,y,["demolition"]);const s=localJournal(t,f),r=await begin(f,x);
+ const b=s.j.bindAscension(f.l.accounts,f.l.ascension,x.token),other=s.j.bindAscension(f.l.accounts,f.l.ascension,y.token);
+ await b.command(wire(r,reward(1,{position:asTile(r.state.walls[0])})));
+ a.equal(other.pending(),null);a.equal((await other.setConnected(true)).outcome,"none");
+ a.throws(()=>s.j.bind(f.l.accounts,x.token).purchase({rewardId:"snare",quantity:1,catalogVersion:1,total:300}),e=>e.code==="PENDING_ASCENSION");
+ await cmd(f,x,r,{type:"abandon"},"external-close");
+ a.equal((await b.setConnected(true)).outcome,"conflict");a.deepEqual(b.pending(),{kind:"command"});a.equal(f.l.accounts.wallet(x.token).inventory.demolition,1);
+});
+test("E2 receipt never replaces newer authoritative state; no stale account publication after dispose",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const s=localJournal(t,f),r=await begin(f,x);
+ let release;const delay={...f.l.ascension,async command(token,input){const receipt=await f.l.ascension.command(token,input);await new Promise(r=>{release=r});return receipt}};
+ const b=s.j.bindAscension(f.l.accounts,delay,x.token);await b.setConnected(true);
+ const task=b.command(wire(r,reward(1,{position:asTile(r.state.walls[0])})));
+ while(!release)await new Promise(r=>setTimeout(r,1));
+ const latest=f.l.ascension.discover(x.token).run;f.at(latest.state.clockMs);await cmd(f,x,latest,{type:"abandon"},"external-terminal");
+ b.dispose();release();a.deepEqual(await task,{outcome:"detached"});
+ const c=s.j.bindAscension(f.l.accounts,f.l.ascension,x.token);a.equal((await c.setConnected(true)).outcome,"none");a.equal(c.pending(),null);
+});
+test("E2 old purchase journal migrates without losing pending purchase",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);
+ const filename=path.join(path.dirname(f.file),"legacy-pending.db"),db=new DatabaseSync(filename);
+ db.exec("CREATE TABLE pending_purchase(account TEXT PRIMARY KEY, op TEXT NOT NULL UNIQUE, reward_id TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 100), version INTEGER NOT NULL, total INTEGER NOT NULL CHECK(total>0)) STRICT; PRAGMA application_id="+0x4f4d4d50+"; PRAGMA user_version=1;");
+ db.prepare("INSERT INTO pending_purchase VALUES(?,?,?,?,?,?)").run(x.accountId,"op-legacy-purchase","snare",1,1,300);db.close();
+ const j=openPurchaseJournal(filename);try{
+ const b=j.bindAscension(f.l.accounts,f.l.ascension,x.token);a.throws(()=>b.start(entry),e=>e.code==="PENDING_PURCHASE");
+ a.deepEqual(j.bind(f.l.accounts,x.token).view().pending,{rewardId:"snare",quantity:1,catalogVersion:1,total:300});
+ a.equal(j.bind(f.l.accounts,x.token).setConnected(false).outcome,"pending");a.equal(j.bind(f.l.accounts,x.token).setConnected(true).outcome,"confirmed");a.equal((await b.start(entry)).outcome,"pending");
+ }finally{j.close()}
+});
+
+test("E2 immediate discovery after turn is valid but actual arrival clock rollback fails",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const r=await begin(f,x);
+ f.at(1000);const next=await cmd(f,x,r,reward(1,{position:asTile(r.state.walls[0])}),"instant-read");
+ a(next.state.clockMs>=1000);const view=f.l.ascension.discover(x.token);
+ a.deepEqual(view.run,next);a.equal(view.timing.elapsedMs,1000);a.equal(view.timing.catalogCooldownMs,30000);
+ f.at(999);a.throws(()=>f.l.ascension.discover(x.token),e=>e.code==="AUTH_CLOCK_ROLLBACK");
+});
+test("E2 historic receipt recovery returns latest terminal state, not old board",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const s=localJournal(t,f),r=await begin(f,x);
+ const lost={...f.l.ascension,async command(token,input){await f.l.ascension.command(token,input);throw Error("lost")}};
+ const b=s.j.bindAscension(f.l.accounts,lost,x.token);await b.setConnected(true);
+ await b.command(wire(r,reward(1,{position:asTile(r.state.walls[0])})));
+ const next=f.l.ascension.discover(x.token).run;f.at(next.state.clockMs);const end=await cmd(f,x,next,{type:"abandon"},"terminal-latest");
+ const c=s.j.bindAscension(f.l.accounts,f.l.ascension,x.token),out=await c.setConnected(true);
+ a.equal(out.outcome,"confirmed");a.equal(out.latest.revision,end.revision);a.equal(out.latest.active,false);a.equal(out.current,null);
+});

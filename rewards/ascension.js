@@ -183,7 +183,10 @@ function attachAscension({ledger,authenticated,requireThat,integer,exact}){
   return authenticated(token,(account,now)=>{
    const r=ledger.activeRun(account);if(!r)return null;
    const d=decode(r),elapsed=now-d.startAt;
-   need(Number.isSafeInteger(elapsed)&&elapsed>=d.state.clockMs,"ASCENSION_CLOCK");
+   // Enemy resolution advances the engine clock beyond the command's
+   // trusted arrival sample; immediate readback must not reject that gap.
+   // Compare against last accepted arrival, not animation completion.
+   need(Number.isSafeInteger(elapsed)&&elapsed>=(d.commands.at(-1)?.at??0),"ASCENSION_CLOCK");
    const a=d.state.ascension;
    return {run:view(r,d),timing:{elapsedMs:elapsed,catalogCooldownMs:Math.max(0,a.readyAt-elapsed),
     focusCooldownMs:Math.max(0,d.state.rewardCooldownUntil-elapsed),
@@ -191,6 +194,17 @@ function attachAscension({ledger,authenticated,requireThat,integer,exact}){
     fixtureLimitReached:elapsed>MAX_MS||d.commands.length>=MAX_COMMANDS}};
   });
  }
- return Object.freeze({start,startAllocated,command,state,recover,discover});
+ // Pure structural normalization for the trusted local pending coordinator.
+ // No authorization or gameplay acceptance is conferred by preparation.
+ function prepareStart(x){
+  need(exact(x,["operationId","seed","difficulty","loadout"])&&opOK(x.operationId),"ASCENSION_REQUEST");
+  const r=startRequest({...x,runId:1});
+  return {operationId:x.operationId,seed:r.seed,difficulty:r.difficulty,loadout:r.loadout};
+ }
+ function prepareCommand(x){
+  const r=commandRequest(x);
+  return {operationId:x.operationId,runId:r.runId,expectedRevision:r.expectedRevision,expectedDigest:r.expectedDigest,action:r.action};
+ }
+ return Object.freeze({start,startAllocated,command,state,recover,discover,prepareStart,prepareCommand});
 }
 module.exports=Object.freeze({attachAscension});
