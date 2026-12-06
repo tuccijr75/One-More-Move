@@ -1,28 +1,17 @@
 # One More Move — Repository agent contract
 
-Owner authorized installation of this contract. Keep it as a small routing layer, not a duplicate gameplay specification. The five project source files may live outside the checkout; fetch or request them if required.
+Read current owner-approved task and exact source revision before editing. The external project pack (`01_system.md` through `06_integration.md`) is a working view, not automatic sync. Authority: current explicit scoped owner approvals, `app/rules.md`, `docs/OMM-2-MIGRATION.md`, `PLATFORM_LAYOUT.md`, relevant approved domain decisions. Read `docs/ACCEPTANCE.md` and current receipts for actual qualification. Earlier pending policy prose does not override later approvals. Never promote a proposal because code/tests pass.
 
-## Read first
+## Scope and ownership
 
-- `app/rules.md` — gameplay authority; flag §1.2 vs §6.4, preserve current reroll.
-- `docs/OMM-2-MIGRATION.md` — approved architecture/sequence and release gates.
-- `PLATFORM_LAYOUT.md` — active sources vs historical native copies.
-- `docs/TACTICS.md`, `docs/LAB.md`, `docs/ACCEPTANCE.md`, `docs/MOBILE-ACCEPTANCE.md`, `docs/NEOCITIES.md` — evidence, proposals, acceptance and deployment limits.
-- `package.json` and relevant code/test files at exact checked-out revision. PR #12 merged at `6d534524564fa8705dfba157a59fb6b7f081f6dd`; verify current HEAD and main before edits.
+One canonical web/Windows runtime; no native mobile or duplicate engine. Roblox suspended; preserve source/tests. Full wall reroll and zero-turn portal approved; Standard baseline, Hard tactical-v2, Hardcore tactical-v4; immutable difficulty/global tuning, kill-first/BFS/coordination, seeded baseline and CUSTOM scoring separation. Keep module order and source-owned logic. No generated-output edits, runtime patches or unnecessary dependencies/abstractions.
 
-## Working rules
+Authorized game/release branch `feat/omm-2-production`; authorized rewards/shared coordination branch `feat/omm-rewards`. Retrieve actual HEAD and main; one-intent non-force expected-parent commit, reconcile drift, no destructive reset or main merge without approval. ONB/CH-004 source may be owner-local; verify exact manifests and deployed version, not just Git. Read `docs/WEEKLY.md`, `docs/WEEKLY-REPLAY.md`, `docs/ONB.md`, `docs/REWARD-ACCOUNTS.md`, `docs/REWARDS.md`, `docs/REWARD-UI.md` where present on relevant branch. ONB owns one player account/consent; CH-004 competition; RWD ownership/Ascension; Relay sanitized publication. Same persistent identity target, distinct credentials, no separate rewards login or live integration without joint approval. Retention decoupling is proposed, not fixed; preserve explicit erasure and legacy dependencies until verified retirement. No speculative service, table or scheduler; audit consumer/necessity first.
 
-Work only on authorized `feat/omm-2-production` tasks. No force push, main merge, public release, account change, security-boundary expansion, secret storage or deployment without explicit owner approval. Never use or request GitHub API keys or Actions secrets. Neocities `/omm/` only, owner-local key if specifically authorized; no root/AICS changes or deletes. Existing connector authorization is not permission to publish.
+## Security and release
 
-Source-only root-cause edits, minimal single-intent commits, no runtime shims, duplicated engines, native-mobile revival, new dependencies or generated-output edits. Keep module order, immutable config, shared BFS, deterministic RNG, kill/chase-first, unique enemy destinations and ability/portal invariants. Preserve baseline and all current regression gates. Owner approved production integration of Standard baseline / Hard tactical-v2 / Hardcore tactical-v4 on web/Windows. Roblox suspended; preserve its source and tests. Client cannot select trusted planner. Portal zero-turn legacy and wall conflict require owner decisions. Do not silently correct rules or loosen fixtures.
+No secrets in GitHub/Actions secrets, chat, files, logs or artifacts. Owner-local credentials/authorized connectors only; no live writes, external communications, deployment, permission/billing changes or publishing without exact owner authorization. Electron sandbox/contextIsolation on, nodeIntegration off; main-only encrypted credentials, narrow IPC, stable app ID/userData/pending submissions. Incompatible ranked build must not invalidate ownership. Neocities /omm/ only, no root/AICS/deletes/Vercel. Verify current official provider/API limits and dependency support. Do not weaken competition or privacy guards to reduce onboarding friction.
 
-## Validation and delivery
+## Validation
 
-Run `npm run check` and `npm run refactor:check` (full Git history), targeted lab scripts, Luau fixture/integration/trace runners for Roblox changes; see docs/LAB.md and exact package commands. `npm run lab:luau`, `luau dist/lab/luau/TacticalRunner.luau`, `luau dist/lab/luau/TraceRunner.luau` use official Luau 0.730. Rojo 7.6.1 builds are not Studio execution. No claim of actual device test without receipt. Test-only candidate port in `roblox/tests/Tactical.lua`; trusted optional planner in Simulation is not a shipping switch. Record exact commit, commands, tests, failures, raw provenance, risk and next step. A passing CI run from a different revision is not proof. Preserve owner approvals in handoff; no automatic canon promotion.
-
-Current next slice: qualify the approved JS policy routing on exact-revision CI and web/Windows devices; preserve explicit baseline regressions.
-
-
-## Owner decision — 2026-11-28
-
-Roblox development is suspended indefinitely; preserve existing Luau source, tests and historical evidence. Roblox qualification is not a gate for web/Windows releases. Active product: canonical JavaScript browser (desktop/mobile) and Electron Windows. Commercial objective: maximize sustainable net revenue; specific monetization, storefront commitments, spending and publication require separate approval. Owner approved Standard baseline / Hard tactical-v2 / Hardcore tactical-v4 for production integration; implementation and exact-revision qualification remain pending. No main merge or deployment authorized.
+Use exact current package scripts, lockfile, source manifests and receipt commands. `npm run check`, `npm run refactor:check` (full Git history), affected replay/desktop/CH-004/RWD and local D1/workerd tests, applicable lab checks. Roblox only when explicitly resumed; Luau/CLI and Rojo build not Studio. Preserve strict seed/trace gates, exact ranked fingerprint and engine; new build compatibility independently approved. Tests use synthetic accounts; no live fake entries. Record source SHA/bundle, exact job/step conclusions, raw logs, limitations, rollback and next action. Distinguish build/VM/native/physical/live readback. Reuse existing policies/maintenance safely; retirement requires dependency, migration and compatibility proof. No test weakening or unapproved activation. Current tasks are retrieved from domain docs and project state, not a hard-coded next slice.
