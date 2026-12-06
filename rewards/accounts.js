@@ -153,6 +153,6 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
    return {held:true};
   });
  }
- return {api:Object.freeze({issueChallenge,completeLink,wallet,purchase,recover,history,availableInventory,rotate,logout,revokeAll}),holdFixture,time};
+ return {api:Object.freeze({issueChallenge,completeLink,wallet,purchase,recover,history,availableInventory,rotate,logout,revokeAll}),holdFixture,time,authenticated};
 }
 module.exports=Object.freeze({ACCOUNT_DDL,issuerContract,attachAccounts});

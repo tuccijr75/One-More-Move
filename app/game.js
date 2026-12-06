@@ -193,6 +193,7 @@ const OMMCore = (() => {
     const entry = gameState.portal;
     const heldLife = gameState.hasExtraLife;
     progression.advanceStage(gameState, gameState.tuning);
+    if (headlessRuntime?.rewards && gameState.ascension) gameState.ascension.run = headlessRuntime.rewards.syncStage(gameState.ascension.run, gameState.stage);
     if (entry) emitEffect(gameState, "portal", [entry]);
     if (!heldLife && gameState.hasExtraLife) {
       emitEffect(gameState, "lifeEarned", [gameState.player]);
@@ -274,6 +275,7 @@ const OMMCore = (() => {
         gameState.effects.intentTiles = null;
       }
 
+      const beforeEnemies = headlessRuntime?.rewards && gameState.ascension ? gameState.enemies : null;
       gameState.enemies = plan.resolvedMoves;
       playEnemySound();
       const killer = gameState.enemies.find((enemy) => enemy.stunned === 0 && samePosition(enemy, gameState.player));
@@ -282,6 +284,11 @@ const OMMCore = (() => {
         if (result === "DEAD") return false;
       }
 
+      if (headlessRuntime?.rewards && gameState.ascension) {
+        const trap = headlessRuntime.rewards.resolveSnare(gameState.ascension.run, gameState.stage, beforeEnemies, gameState.enemies, gameState.player);
+        gameState.ascension.run = trap.run;
+        gameState.enemies = trap.enemies;
+      }
       const enemyKeys = new Set(gameState.enemies.map(posKey));
       if (!hasPlayerEscape(gameState, enemyKeys)) {
         const result = handleDeath(gameState, "No escape.", null);
@@ -444,8 +451,35 @@ const OMMCore = (() => {
     console.assert(reachable.has(posKey(gameState.portal)), "Portal must be reachable");
   }
 
+  // Node-only Ascension candidate. The trusted adapter owns initial inventory
+  // and persists only actions derived from this runtime. No browser entry point.
+  function activateAscension(gameState, action) {
+    const a = gameState.ascension;
+    if (!a || gameState.seedMode !== "ASCENSION" || gameState.weekly) return false;
+    const result = headlessRuntime.rewards.planActivation(gameState, a.run, action.slot, action.target);
+    if (!result.ok) return false;
+    const spent = result.run.slots[action.slot].remaining < a.run.slots[action.slot].remaining;
+    // Provisional catalog-only cooldown, independent of existing Focus.
+    // Free Anchor marking does not debit or start cooldown.
+    if (spent && (performanceNow() < a.readyAt || a.lastSpentTurn === gameState.turns)) return false;
+    a.run = result.run;
+    if (spent) {
+      a.readyAt = performanceNow() + config.GLOBAL_COOLDOWN_MS;
+      a.lastSpentTurn = gameState.turns;
+    }
+    const oldPlayer = gameState.player;
+    Object.assign(gameState, result.patch);
+    if (!samePosition(oldPlayer, gameState.player)) {
+      gameState.playerTrail.unshift(posKey(gameState.player));
+      gameState.playerTrail = gameState.playerTrail.slice(0, 2);
+    }
+    if (result.turn === "portal") advanceStage(gameState);
+    else if (result.turn === "enemy") queueTurn(gameState);
+    return true;
+  }
+
   // Node-only runtime. Sequential isolated runs; canonical movement, AI, rewards and progression.
-  function createHeadlessRun({ seed, difficulty: selectedDifficulty = "standard", settings = DEFAULT_TUNING, inputMs = 1000, enemyPolicy = "baseline", traceEnemyTurns = false, clockScale = 1 } = {}) {
+  function createHeadlessRun({ seed, difficulty: selectedDifficulty = "standard", settings = DEFAULT_TUNING, inputMs = 1000, enemyPolicy = "baseline", traceEnemyTurns = false, clockScale = 1, ascension = null } = {}) {
     if (hasDOM) throw new Error("Headless runtime is not available in browser play");
     if (headlessRuntime?.busy) throw new Error("A headless command is still resolving");
     if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff || !isDifficulty(selectedDifficulty)) {
@@ -458,8 +492,20 @@ const OMMCore = (() => {
     difficulty = selectedDifficulty;
     tuning = sanitizeTuning({ ...DEFAULT_TUNING, ...settings });
     const runtime = { now: 0, pending: null, busy: false, enemyPolicy };
+    if (ascension !== null) {
+      if (typeof ascension !== "object" || !Number.isSafeInteger(ascension.runId) || ascension.runId < 1 || isCustomTuning(tuning)) throw new Error("Invalid Ascension configuration");
+      runtime.rewards = require("./rewards.js");
+      const planned = runtime.rewards.createRun({mode:"ASCENSION",runId:ascension.runId,loadout:ascension.loadout,inventory:ascension.inventory});
+      if (!planned.ok) throw new Error("Invalid Ascension loadout: " + planned.reason);
+      runtime.ascension = planned.run;
+      runtime.enemyPolicy = selectedDifficulty === "hard" ? "tactical-v2" : selectedDifficulty === "hardcore" ? "tactical-v4" : "baseline";
+    }
     headlessRuntime = runtime;
-    const gameState = initializeState(seed, "LAB");
+    const gameState = initializeState(seed, ascension === null ? "LAB" : "ASCENSION");
+    if (runtime.ascension) {
+      gameState.runId = runtime.ascension.runId;
+      gameState.ascension = {run:runtime.rewards.syncStage(runtime.ascension,gameState.stage),readyAt:0,lastSpentTurn:null};
+    }
     gameState.best = 0;
     state = gameState;
     function assertActive() {
@@ -508,7 +554,8 @@ const OMMCore = (() => {
             if (typeof action.cooldownAt !== "number" || !Number.isSafeInteger(action.cooldownAt * clockScale) || action.cooldownAt < runtime.now) throw new Error("Invalid cooldown clock sample");
             runtime.cooldownAt = action.cooldownAt;
           }
-          if (action.type === "move") accepted = attemptMove(action.dx, action.dy);
+          if (action.type === "reward") accepted = activateAscension(gameState, action);
+          else if (action.type === "move") accepted = attemptMove(action.dx, action.dy);
           else if (action.type === "ability" && ["wall", "freeze", "phase", "time-start", "time-end"].includes(action.name)) {
             accepted = runCommand(action.name);
           } else throw new Error("Unsupported laboratory action");

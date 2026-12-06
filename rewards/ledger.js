@@ -17,6 +17,7 @@ const {FINAL_DDL,attachEntitlements}=require("./entitlements.js");
 const FINAL_SCHEMA=4;
 const {SETTLEMENT_DDL,attachSettlement}=require("./settlement.js");
 const SETTLEMENT_SCHEMA=5;
+const {attachAscension}=require('./ascension.js');
 const APP_ID = 0x4f4d4d52;
 class LedgerError extends Error {
   constructor(code) { super(code); this.name="LedgerError"; this.code=code; }
@@ -53,13 +54,14 @@ CREATE TRIGGER reward_no_delete BEFORE DELETE ON reward_journal
 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 `;
 
-function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements=false,fixtureSettlement=false,clock=Date.now}={}) {
+function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements=false,fixtureSettlement=false,fixtureAscension=false,clock=Date.now}={}) {
   requireThat(typeof filename==="string"&&filename.length>0,"BAD_DATABASE");
   requireThat(integer(busyMs,0,5000),"BAD_TIMEOUT");
   requireThat(typeof clock==="function","BAD_CLOCK");
   const issuer=fixtureIssuer===null?null:issuerContract(fixtureIssuer);
   requireThat(typeof fixtureEntitlements==="boolean"&&(!fixtureEntitlements||issuer),"FIXTURE_ISSUER_REQUIRED");
   requireThat(typeof fixtureSettlement==="boolean"&&(!fixtureSettlement||fixtureEntitlements),"FIXTURE_ENTITLEMENTS_REQUIRED");
+  requireThat(typeof fixtureAscension==="boolean"&&(!fixtureAscension||fixtureSettlement),"FIXTURE_SETTLEMENT_REQUIRED");
   const db=new DatabaseSync(filename);
   let outer=null;
   function tx(write,fn) {
@@ -210,6 +212,7 @@ function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements
     ledger.holdAccountFixture=accounts.holdFixture;
     if(fixtureEntitlements)ledger.entitlements=attachEntitlements({db,tx,issuer,time:accounts.time,requireThat,exact,integer});
     if(fixtureSettlement)ledger.settlement=attachSettlement({db,tx,entitlements:ledger.entitlements,time:accounts.time,grantFixture,requireThat,exact});
+    if(fixtureAscension)ledger.ascension=attachAscension({ledger,authenticated:accounts.authenticated,requireThat,integer,exact});
   }
   return Object.freeze(ledger);
 }

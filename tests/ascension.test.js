@@ -1,0 +1,207 @@
+"use strict";
+const {test}=require("node:test"),a=require("node:assert/strict"),fs=require("node:fs"),os=require("node:os"),path=require("node:path"),{DatabaseSync}=require("node:sqlite");
+const {generateKeyPairSync,sign,createHash,randomUUID}=require("node:crypto"),{spawn}=require("node:child_process");
+const core=require("../app/game.js"),rewards=require("../app/rewards.js"),{openLedger}=require("../rewards/ledger.js");
+const BASE=1800000000000,keys=generateKeyPairSync("ed25519");
+const config={issuer:"fixture-competition",audience:"fixture-rewards",scope:"fixture-scope",keyId:"fixture-key",publicKey:keys.publicKey};
+const hash=x=>createHash("sha256").update(x).digest("hex"),subject=n=>"fixture-sub-"+hash(String(n));
+const reject=(fn,code)=>a.rejects(fn,e=>e.code===code),dir={L:[-1,0],R:[1,0],U:[0,-1],D:[0,1]};
+const move=k=>{const [dx,dy]=dir[k];return {type:"move",dx,dy}};
+const path777="R L R L R D L D D R D R R U U U L L L L L".split(" ");
+const deathPath="L D L D F D R R L R L R L R".split(" ");
+const deathTimes=[1000,2250,3500,4750,6000,7000,8250,9500,10750,12000,13250,14500,15750,17000];
+const reward=(slot,target)=>({type:"reward",slot,target});
+const coords=Array.from({length:100},(_,i)=>({x:i%10,y:Math.floor(i/10)}));
+const asTile=k=>{const [x,y]=k.split(",").map(Number);return {x,y}};
+const game=s=>({...s,walls:new Set(s.walls),runId:s.ascension.run.runId});
+const itemLoad=id=>rewards.catalog[id].kind==="equipment"?{equipment:id,consumables:[]}:{equipment:null,consumables:[id]};
+function head(id,seed=777){return core.createHeadlessRun({seed,inputMs:1000,traceEnemyTurns:true,ascension:{runId:1,loadout:itemLoad(id),inventory:{[id]:1}}})}
+function targets(id,s){
+ const effect=rewards.catalog[id].effect;
+ if(effect==="demolition")return s.walls.map(k=>({position:asTile(k)}));
+ if(["barricade","snare","relocate-portal"].includes(effect))return coords.map(position=>({position}));
+ if(effect==="relocate-wall")return s.walls.flatMap(k=>coords.map(position=>({from:asTile(k),position})));
+ if(effect==="transposition")return s.enemies.map(e=>({enemyId:e.id}));
+ if(effect==="dominion")return ["north","south","west","east"].map(direction=>({direction}));
+ return [{}];
+}
+async function findActivation(id){
+ const slot=rewards.catalog[id].kind==="equipment"?0:1;
+ for(const [seed,steps] of [[777,path777],[20789,deathPath]]){
+  const run=head(id,seed);
+  for(const k of [...steps,null]){
+   const s=run.snapshot();if(s.gameOver)break;
+   for(const target of targets(id,s)){
+    const plan=rewards.planActivation(game(s),s.ascension.run,slot,target);
+    if(plan.ok)return {run,s,plan,slot,target};
+   }
+   if(k===null)break;
+   const r=await run.dispatch(k==="F"?{type:"ability",name:"phase"}:move(k));if(!r.accepted)break;
+  }
+ }
+ throw Error("No natural activation "+id);
+}
+for(const id of Object.keys(rewards.catalog).filter(x=>x!=="spatial-anchor"))test("canonical effect integration: "+id,async()=>{
+ const {run,s,plan,slot,target}=await findActivation(id),r=await run.dispatch(reward(slot,target));
+ a.equal(r.accepted,true);a.equal(r.state.ascension.run.slots[slot].remaining,s.ascension.run.slots[slot].remaining-1);
+ a.equal(r.state.rewardCooldownUntil,s.rewardCooldownUntil);
+ a.equal(r.state.ascension.readyAt,s.clockMs+1000+30000);
+ if(plan.turn==="portal"){a.equal(r.state.stage,s.stage+1);a.equal(r.state.turns,s.turns);a.equal(r.enemyTurn,null);a.equal(r.state.ascension.run.stage,r.state.stage);a.equal(r.state.ascension.run.snare,null);return}
+ a(r.enemyTurn,"normal enemy response");
+ for(const [k,v] of Object.entries(plan.patch)){a.deepEqual(r.enemyTurn.before[k],v instanceof Set?[...v].sort():v,k)}
+ if(!r.state.gameOver)a.equal(r.state.turns,s.turns+1);
+});
+test("free Anchor mark and return; mark has no turn, debit or cooldown",async()=>{
+ const run=head("spatial-anchor"),s=run.snapshot(),mark=await run.dispatch(reward(0,{action:"mark"}));
+ a(mark.accepted);a.equal(mark.state.turns,0);a.equal(mark.state.ascension.run.slots[0].remaining,1);a.equal(mark.state.ascension.readyAt,0);a.equal(mark.enemyTurn,null);
+ a.deepEqual(mark.state.ascension.run.anchor.position,s.player);
+ a((await run.dispatch(move("R"))).accepted);
+ const r=await run.dispatch(reward(0,{action:"return"}));a(r.accepted);a.deepEqual(r.enemyTurn.before.player,s.player);a.equal(r.state.ascension.run.slots[0].remaining,0);a.equal(r.state.ascension.run.anchor,null);
+});
+test("normal enemy movement onto snare triggers stun, not a pre-move relocation",async()=>{
+ const run=head("snare");
+ for(const k of path777){
+  const s=run.snapshot();if(s.gameOver)break;
+  const predicted=core.planEnemyMovesForState(game(s)).resolvedMoves;
+  const entry=predicted.find(e=>!s.enemies.some(b=>b.x===e.x&&b.y===e.y)&&!(e.x===s.player.x&&e.y===s.player.y)&&rewards.planActivation(game(s),s.ascension.run,1,{position:{x:e.x,y:e.y}}).ok);
+  if(entry){
+   const r=await run.dispatch(reward(1,{position:{x:entry.x,y:entry.y}}));a(r.accepted);
+   a(!r.state.gameOver);a.equal(r.state.ascension.run.snare,null);a.equal(r.state.enemies.find(e=>e.id===entry.id).stunned,3);return;
+  }
+  a((await run.dispatch(move(k))).accepted);
+ }
+ a.fail("No natural snare entry");
+});
+test("LAB cannot use catalog rewards; Ascension cannot arm over active Focus",async()=>{
+ const classic=core.createHeadlessRun({seed:777,inputMs:0}),before=classic.snapshot();
+ const rejected=await classic.dispatch(reward(1,{position:{x:1,y:1}}));a.equal(rejected.accepted,false);a.deepEqual(rejected.state,before);
+ const run=head("demolition"),s=run.snapshot();a((await run.dispatch({type:"ability",name:"phase"})).accepted);
+ const r=await run.dispatch(reward(1,{position:asTile(s.walls[0])}));a.equal(r.accepted,false);a.equal(r.state.ascension.run.slots[1].remaining,1);
+});
+function setup(t){
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),"omm-ascension-")),file=path.join(dir,"ledger.db");let now=BASE;const handles=new Set();
+ const open=()=>{const l=openLedger(file,{fixtureIssuer:config,fixtureEntitlements:true,fixtureSettlement:true,fixtureAscension:true,clock:()=>now,busyMs:5000});handles.add(l);return l};
+ const close=l=>{l.close();handles.delete(l)};t.after(()=>{for(const l of handles)l.close();fs.rmSync(dir,{recursive:true,force:true})});
+ return {file,open,close,l:open(),at:x=>{now=BASE+x},now:()=>now};
+}
+function link(f,n=1,l=f.l){
+ const c=l.accounts.issueChallenge(),body=JSON.stringify({version:1,environment:"fixture",issuer:config.issuer,audience:config.audience,scope:config.scope,keyId:config.keyId,purpose:"link",eventId:"fixture-event-"+randomUUID(),issuedAt:f.now(),expiresAt:f.now()+1000,challenge:c.challenge,browserProofHash:c.browserProofHash,subject:subject(n)});
+ return l.accounts.completeLink({challenge:c.challenge,browserProof:c.browserProof,envelope:{body,signature:sign(null,Buffer.from(body),keys.privateKey).toString("hex")}});
+}
+function equip(f,x,ids){
+ f.l.grantFixture({account:x.accountId,operationId:"op-fund-"+x.accountId,awardRef:"fixture-fund-"+x.accountId,amount:50000});
+ for(const id of ids)f.l.accounts.purchase(x.token,{operationId:"op-buy-"+id+"-"+x.accountId,rewardId:id,quantity:1,catalogVersion:1});
+}
+const begin=(f,x,loadout={equipment:null,consumables:["demolition"]},seed=777,runId=1,l=f.l)=>l.ascension.start(x.token,{operationId:"op-asc-user-start-"+runId,runId,seed,difficulty:"standard",loadout});
+const cmd=(f,x,r,action,id="move",l=f.l)=>l.ascension.command(x.token,{operationId:"op-asc-user-"+id,runId:r.runId,expectedRevision:r.revision,expectedDigest:r.digest,action});
+function raw(f,fn){const db=new DatabaseSync(f.file);try{return fn(db)}finally{db.close()}}
+test("authenticated start, legal debit and exact replay; invalid action leaves reservation unchanged",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const r=await begin(f,x);a.equal(r.state.seedMode,"ASCENSION");a.deepEqual(await begin(f,x),r);
+ a.deepEqual(f.l.accounts.availableInventory(x.token),{});a.equal(f.l.accounts.wallet(x.token).inventory.demolition,1);
+ await reject(()=>cmd(f,x,r,reward(1,{position:r.state.player}),"invalid"),"ASCENSION_ILLEGAL_ACTION");a.deepEqual(f.l.ascension.state(x.token,1),r);
+ const target=asTile(r.state.walls[0]),next=await cmd(f,x,r,reward(1,{position:target}),"debit");
+ a.equal(next.revision,2);a.equal(next.debit.rewardId,"demolition");a.equal(next.state.walls.includes(r.state.walls[0]),false);a.deepEqual(f.l.accounts.wallet(x.token).inventory,{});
+ a.deepEqual(await cmd(f,x,r,reward(1,{position:target}),"debit"),next);
+ await reject(()=>cmd(f,x,r,move("R"),"stale"),"STALE_RUN");
+ const l=f.open();a.deepEqual(l.ascension.recover(x.token,"op-asc-user-debit"),next);
+ f.at(1000);const close=await cmd(f,x,next,{type:"abandon"},"abandon",l);a.equal(close.active,false);
+});
+test("unowned loadout, extra fields and another account fail closed",async t=>{
+ const f=setup(t),x=link(f),y=link(f,2);
+ await reject(()=>begin(f,x),"NOT_OWNED");equip(f,x,["demolition"]);const r=await begin(f,x);
+ a.equal(f.l.ascension.state(y.token,1),null);await reject(()=>cmd(f,y,r,move("R"),"foreign"),"RUN_NOT_ACTIVE");
+ await reject(()=>f.l.ascension.command(x.token,{operationId:"op-asc-user-spoof",runId:1,expectedRevision:1,expectedDigest:r.digest,action:move("R"),snapshot:"forged"}),"ASCENSION_REQUEST");
+ await reject(()=>cmd(f,x,r,{...reward(1,{position:asTile(r.state.walls[0])}),amount:0},"spoof"),"ASCENSION_ACTION");
+ a.equal(f.l.accounts.reserveFixture,undefined);
+});
+test("free mark checkpoint, equipment return and persistent replay after restart",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["spatial-anchor"]);const r=await begin(f,x,itemLoad("spatial-anchor"));
+ const mark=await cmd(f,x,r,reward(0,{action:"mark"}),"mark");a.equal(mark.kind,"checkpoint");a.equal(mark.slots[0].remaining,1);
+ f.at(1000);const m=await cmd(f,x,mark,move("R"),"move");f.close(f.l);const l=f.open();
+ f.at(2000);const ret=await cmd(f,x,m,reward(0,{action:"return"}),"return",l);a.equal(ret.kind,"activate");a.equal(ret.debit,null);a.equal(ret.slots[0].remaining,0);
+ a.equal(l.accounts.wallet(x.token).inventory["spatial-anchor"],1);
+});
+test("canonical death closes run and releases unused reservations atomically",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);let r=await begin(f,x,undefined,20789);
+ for(const [i,k] of deathPath.entries()){f.at(deathTimes[i]);r=await cmd(f,x,r,k==="F"?{type:"ability",name:"phase"}:move(k),"death-"+i)}
+ a.equal(r.state.gameOver,true);a.equal(r.active,false);a.equal(r.state.turns,12);a.equal(r.actionRevision,r.revision-1);a.equal(f.l.accounts.availableInventory(x.token).demolition,1);
+ a.deepEqual(f.l.ascension.recover(x.token,"op-asc-user-death-13"),r);
+});
+test("failed SQL debit rolls back board and inventory; retry works",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const r=await begin(f,x),act=reward(1,{position:asTile(r.state.walls[0])});
+ raw(f,db=>db.exec("CREATE TRIGGER fixture_fail AFTER INSERT ON reward_run_event WHEN NEW.kind='activate' BEGIN SELECT RAISE(ABORT,'forced failure'); END;"));
+ await a.rejects(()=>cmd(f,x,r,act,"rollback"),/forced failure/);a.deepEqual(f.l.ascension.state(x.token,1),r);a.equal(f.l.accounts.wallet(x.token).inventory.demolition,1);
+ raw(f,db=>db.exec("DROP TRIGGER fixture_fail"));const next=await cmd(f,x,r,act,"rollback");a.equal(next.debit.rewardId,"demolition");
+});
+test("concurrent commands on same revision only commit once; revoked token cannot act",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const r=await begin(f,x),act=reward(1,{position:asTile(r.state.walls[0])});
+ const out=await Promise.allSettled([cmd(f,x,r,act,"race-a"),cmd(f,x,r,act,"race-b")]);a.equal(out.filter(x=>x.status==="fulfilled").length,1);a.equal(out.find(x=>x.status==="rejected").reason.code,"STALE_RUN");
+ const next=out.find(x=>x.status==="fulfilled").value;f.at(1000);f.l.accounts.logout(x.token);await reject(()=>cmd(f,x,next,move("R"),"revoked"),"SESSION_UNAVAILABLE");
+});
+
+test("catalog cooldown blocks another charge until 30 seconds and a completed turn",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition","barricade"]);const r=await begin(f,x,{equipment:null,consumables:["demolition","barricade"]});
+ const first=await cmd(f,x,r,reward(1,{position:asTile(r.state.walls[0])}),"first");
+ const g=game(first.state),target=coords.find(position=>rewards.planActivation(g,first.state.ascension.run,2,{position}).ok);
+ a(target);f.at(29999);await reject(()=>cmd(f,x,first,reward(2,{position:target}),"early"),"ASCENSION_ILLEGAL_ACTION");
+ a.equal(f.l.accounts.wallet(x.token).inventory.barricade,1);a.deepEqual(f.l.ascension.state(x.token,1),first);
+ f.at(30000);const second=await cmd(f,x,first,reward(2,{position:target}),"ready");a.equal(second.debit.rewardId,"barricade");a.equal(second.state.rewardCooldownUntil,first.state.rewardCooldownUntil);
+});
+test("portal shift persists canonical zero-turn stage transition and consumes only once",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["portal-shift"]);let r=await begin(f,x,itemLoad("portal-shift"));
+ for(const [i,k] of path777.entries()){
+  if(r.state.portal)break;f.at((i+1)*1250);r=await cmd(f,x,r,move(k),"portal-"+i)
+ }
+ a(r.state.portal);const old=r;f.at(r.state.clockMs+1000);r=await cmd(f,x,r,reward(1,{}),"shift");
+ a.equal(r.state.stage,old.state.stage+1);a.equal(r.state.turns,old.state.turns);a.equal(r.debit.rewardId,"portal-shift");a.deepEqual(f.l.accounts.wallet(x.token).inventory,{});
+ a.deepEqual(await cmd(f,x,old,reward(1,{}),"shift"),r);
+});
+test("terminal reward consumes once and closes atomically; injected close failure rolls all back",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);
+ // Find a natural legal position where a wall demolition receives a fatal
+ // normal enemy response; derive it from canonical play, not a forced board.
+ let selected=null;
+ for(const [seed,steps] of [[20789,deathPath],[777,path777]]){
+  for(let n=0;n<steps.length&&!selected;n++){
+   const run=core.createHeadlessRun({seed,inputMs:1000,ascension:{runId:1,loadout:itemLoad("demolition"),inventory:{demolition:1}}});
+   let state=run.snapshot(),ok=true;
+   for(const k of steps.slice(0,n)){if(state.gameOver){ok=false;break}const r=await run.dispatch(k==="F"?{type:"ability",name:"phase"}:move(k));if(!r.accepted){ok=false;break}state=r.state}
+   if(!ok||state.gameOver)continue;
+   const wall=state.walls.find(k=>rewards.planActivation(game(state),state.ascension.run,1,{position:asTile(k)}).ok);
+   if(!wall)continue;
+   const r=await run.dispatch(reward(1,{position:asTile(wall)}));
+   if(r.accepted&&r.state.gameOver)selected={seed,steps:steps.slice(0,n),wall};
+  }
+  if(selected)break;
+ }
+ a(selected,"natural fatal activation");
+ let r=await begin(f,x,undefined,selected.seed);
+ for(const [i,k] of selected.steps.entries()){f.at(r.state.clockMs+1000);r=await cmd(f,x,r,k==="F"?{type:"ability",name:"phase"}:move(k),"fatal-"+i)}
+ f.at(r.state.clockMs+1000);const act=reward(1,{position:asTile(selected.wall)});
+ raw(f,db=>db.exec("CREATE TRIGGER fixture_close_fail BEFORE INSERT ON reward_run_event WHEN NEW.kind='close' BEGIN SELECT RAISE(ABORT,'forced close failure'); END;"));
+ await a.rejects(()=>cmd(f,x,r,act,"fatal"),/forced close failure/);a.deepEqual(f.l.ascension.state(x.token,1),r);a.equal(f.l.accounts.wallet(x.token).inventory.demolition,1);
+ raw(f,db=>db.exec("DROP TRIGGER fixture_close_fail"));const end=await cmd(f,x,r,act,"fatal");a(end.state.gameOver);a.equal(end.active,false);a.equal(end.debit.rewardId,"demolition");a.equal(end.revision,r.revision+2);a.deepEqual(f.l.accounts.wallet(x.token).inventory,{});
+ a.deepEqual(await cmd(f,x,r,act,"fatal"),end);
+});
+function childCommand(f,x,r,action,id){
+ const modulePath=path.resolve(__dirname,"../rewards/ledger.js");
+ const code='const {openLedger}=require(process.argv[1]),{createPublicKey}=require("node:crypto");let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",async()=>{const x=JSON.parse(s);let l;try{l=openLedger(x.file,{fixtureIssuer:{...x.config,publicKey:createPublicKey(x.config.publicKey)},fixtureEntitlements:true,fixtureSettlement:true,fixtureAscension:true,clock:()=>x.now,busyMs:5000});const r=await l.ascension.command(x.token,x.input);console.log(JSON.stringify({ok:true,r}))}catch(e){console.log(JSON.stringify({ok:false,code:e.code||"UNEXPECTED"}))}finally{l?.close()}})';
+ return new Promise((resolve,rejectPromise)=>{const proc=spawn(process.execPath,["-e",code,modulePath],{stdio:["pipe","pipe","pipe"],windowsHide:true});let out="",err="";proc.stdout.on("data",b=>out+=b);proc.stderr.on("data",b=>err+=b);proc.on("error",rejectPromise);proc.on("close",c=>{try{a.equal(c,0,err);resolve(JSON.parse(out))}catch(e){rejectPromise(e)}});proc.stdin.end(JSON.stringify({file:f.file,now:f.now(),config:{...config,publicKey:keys.publicKey.export({type:"spki",format:"pem"})},token:x.token,input:{operationId:"op-asc-user-"+id,runId:r.runId,expectedRevision:r.revision,expectedDigest:r.digest,action}}))});
+}
+test("independent process CAS prevents duplicate debit and exact retries recover receipt",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const r=await begin(f,x),act=reward(1,{position:asTile(r.state.walls[0])});
+ const results=await Promise.all([childCommand(f,x,r,act,"process-a"),childCommand(f,x,r,act,"process-b")]);
+ a.equal(results.filter(x=>x.ok).length,1);a.equal(results.filter(x=>x.code==="STALE_RUN").length,1);
+ const winner=results.find(x=>x.ok).r;const again=await childCommand(f,x,r,act,winner.operationId.slice("op-asc-user-".length));a.deepEqual(again.r,winner);
+ a.deepEqual(f.l.accounts.wallet(x.token).inventory,{});
+});
+
+test("zero-turn portal shift cannot chain another charge in the same completed turn",async()=>{
+ const run=core.createHeadlessRun({seed:777,inputMs:1000,ascension:{runId:1,loadout:{equipment:null,consumables:["portal-shift","demolition"]},inventory:{"portal-shift":1,demolition:1}}});
+ for(const k of path777){if(run.snapshot().portal)break;a((await run.dispatch(move(k))).accepted)}
+ const before=run.snapshot();a(before.portal);
+ const shifted=await run.dispatch(reward(1,{}));a(shifted.accepted);a.equal(shifted.state.turns,before.turns);
+ await run.dispatch({type:"wait",ms:30000});const s=run.snapshot();const target=asTile(s.walls[0]);
+ a(rewards.planActivation(game(s),s.ascension.run,2,{position:target}).ok);
+ const denied=await run.dispatch(reward(2,{position:target}));a.equal(denied.accepted,false);a.equal(denied.state.ascension.run.slots[2].remaining,1);
+});
