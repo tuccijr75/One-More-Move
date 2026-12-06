@@ -1,0 +1,150 @@
+"use strict";
+
+/* RWD-004: offline SQLite reference ledger, synthetic accounts ONLY.
+ * No network, production identity, CH-004 access, or public grant API.
+ * One immutable journal row is the atomic unit of money + inventory. */
+const { DatabaseSync } = require("node:sqlite");
+const { CATALOG_VERSION, catalog } = require("../app/rewards.js");
+const LIMITS = Object.freeze({ balance: 1000000000, quantity: 10000, purchase: 100 });
+const ACCOUNT = /^test-[a-z0-9-]{1,48}$/;
+const OP = /^op-[a-z0-9-]{1,80}$/;
+const AWARD = /^fixture-[a-z0-9-]{1,80}$/;
+const SCHEMA = 1;
+const APP_ID = 0x4f4d4d52;
+class LedgerError extends Error {
+  constructor(code) { super(code); this.name="LedgerError"; this.code=code; }
+}
+function requireThat(condition,code) { if(!condition) throw new LedgerError(code); }
+function match(value,regex) { return typeof value==="string" && regex.test(value); }
+function integer(value,min,max) { return Number.isSafeInteger(value)&&value>=min&&value<=max; }
+function exact(input,keys) {
+  return !!input && typeof input==="object" && !Array.isArray(input) &&
+    Object.keys(input).length===keys.length && keys.every(k=>Object.hasOwn(input,k));
+}
+const DDL = `
+CREATE TABLE reward_journal (
+  seq INTEGER PRIMARY KEY,
+  op TEXT NOT NULL UNIQUE,
+  account TEXT NOT NULL,
+  request TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('grant','purchase')),
+  award_ref TEXT UNIQUE,
+  reward_id TEXT,
+  quantity INTEGER NOT NULL,
+  delta INTEGER NOT NULL,
+  balance_after INTEGER NOT NULL CHECK(balance_after BETWEEN 0 AND 1000000000),
+  inventory_after INTEGER,
+  CHECK((kind='grant' AND award_ref IS NOT NULL AND reward_id IS NULL AND quantity=0 AND delta>0 AND inventory_after IS NULL)
+    OR (kind='purchase' AND award_ref IS NULL AND reward_id IS NOT NULL AND quantity BETWEEN 1 AND 100
+       AND delta<0 AND inventory_after IS NOT NULL AND inventory_after BETWEEN quantity AND 10000))
+) STRICT;
+CREATE INDEX reward_account_seq ON reward_journal(account,seq);
+CREATE INDEX reward_account_item ON reward_journal(account,reward_id);
+CREATE TRIGGER reward_no_update BEFORE UPDATE ON reward_journal
+BEGIN SELECT RAISE(ABORT,'append-only'); END;
+CREATE TRIGGER reward_no_delete BEFORE DELETE ON reward_journal
+BEGIN SELECT RAISE(ABORT,'append-only'); END;
+`;
+
+function openLedger(filename,{busyMs=1000}={}) {
+  requireThat(typeof filename==="string"&&filename.length>0,"BAD_DATABASE");
+  requireThat(integer(busyMs,0,5000),"BAD_TIMEOUT");
+  const db=new DatabaseSync(filename);
+  function tx(write,fn) {
+    db.exec(write?"BEGIN IMMEDIATE":"BEGIN");
+    try { const result=fn(); db.exec("COMMIT"); return result; }
+    catch(error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
+  }
+  try {
+    db.exec("PRAGMA busy_timeout="+busyMs+"; PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;");
+    tx(true,()=>{
+      const app=db.prepare("PRAGMA application_id").get().application_id;
+      const version=db.prepare("PRAGMA user_version").get().user_version;
+      const objects=db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").get().n;
+      if(app===0&&version===0&&objects===0) {
+        db.exec(DDL);
+        db.exec("PRAGMA application_id="+APP_ID+"; PRAGMA user_version="+SCHEMA);
+      } else requireThat(app===APP_ID&&version===SCHEMA,"WRONG_DATABASE");
+    });
+    db.exec("PRAGMA synchronous=FULL");
+  } catch(error) { db.close(); throw error; }
+
+  const byOp=db.prepare("SELECT * FROM reward_journal WHERE op=?");
+  const byAward=db.prepare("SELECT 1 AS found FROM reward_journal WHERE award_ref=?");
+  const sumBalance=db.prepare("SELECT coalesce(sum(delta),0) AS n FROM reward_journal WHERE account=?");
+  const sumItem=db.prepare("SELECT coalesce(sum(quantity),0) AS n FROM reward_journal WHERE account=? AND reward_id=?");
+  const inventoryRows=db.prepare("SELECT reward_id,sum(quantity) AS n FROM reward_journal WHERE account=? AND kind='purchase' GROUP BY reward_id ORDER BY reward_id");
+  const insert=db.prepare("INSERT INTO reward_journal(op,account,request,kind,award_ref,reward_id,quantity,delta,balance_after,inventory_after) VALUES(?,?,?,?,?,?,?,?,?,?)");
+  const historyRows=db.prepare("SELECT * FROM reward_journal WHERE account=? AND seq>? ORDER BY seq LIMIT ?");
+  const walletBalance=account=>sumBalance.get(account).n;
+  const itemCount=(account,id)=>sumItem.get(account,id).n;
+  function checkAccount(account) { requireThat(match(account,ACCOUNT),"SYNTHETIC_ACCOUNT_REQUIRED"); }
+  function receipt(row) {
+    return {sequence:row.seq,operationId:row.op,kind:row.kind,delta:row.delta,balanceAfter:row.balance_after,
+      rewardId:row.reward_id,quantity:row.quantity,inventoryAfter:row.inventory_after,awardRef:row.award_ref};
+  }
+  function perform(account,operationId,request,make) {
+    checkAccount(account);
+    requireThat(match(operationId,OP),"BAD_OPERATION");
+    return tx(true,()=>{
+      const prior=byOp.get(operationId);
+      if(prior) {
+        requireThat(prior.account===account&&prior.request===request,"OPERATION_CONFLICT");
+        return receipt(prior);
+      }
+      const change=make();
+      const balance=walletBalance(account)+change.delta;
+      requireThat(integer(balance,0,LIMITS.balance),balance<0?"INSUFFICIENT_CREDITS":"BALANCE_LIMIT");
+      let quantityAfter=null;
+      if(change.rewardId!==null) {
+        quantityAfter=itemCount(account,change.rewardId)+change.quantity;
+        requireThat(integer(quantityAfter,1,LIMITS.quantity),"INVENTORY_LIMIT");
+      }
+      insert.run(operationId,account,request,change.kind,change.awardRef,change.rewardId,
+        change.quantity,change.delta,balance,quantityAfter);
+      return receipt(byOp.get(operationId));
+    });
+  }
+  // Fixture-only authority. Real settlement must be a separate reviewed adapter.
+  function grantFixture(input) {
+    requireThat(exact(input,["account","operationId","awardRef","amount"]),"BAD_REQUEST");
+    const {account,operationId,awardRef,amount}=input;
+    requireThat(match(awardRef,AWARD)&&integer(amount,1,LIMITS.balance),"BAD_GRANT");
+    return perform(account,operationId,JSON.stringify(["grant",awardRef,amount]),()=>{
+      requireThat(!byAward.get(awardRef),"DUPLICATE_AWARD");
+      return {kind:"grant",awardRef,rewardId:null,quantity:0,delta:amount};
+    });
+  }
+  function purchase(input) {
+    requireThat(exact(input,["account","operationId","rewardId","quantity","catalogVersion"]),"BAD_REQUEST");
+    const {account,operationId,rewardId,quantity,catalogVersion}=input;
+    requireThat(typeof rewardId==="string"&&rewardId.length<=64&&integer(quantity,1,LIMITS.purchase)&&
+      integer(catalogVersion,1,Number.MAX_SAFE_INTEGER),"BAD_PURCHASE");
+    return perform(account,operationId,JSON.stringify(["purchase",rewardId,quantity,catalogVersion]),()=>{
+      requireThat(catalogVersion===CATALOG_VERSION,"CATALOG_VERSION");
+      requireThat(Object.hasOwn(catalog,rewardId),"UNKNOWN_REWARD");
+      const item=catalog[rewardId];
+      if(item.kind==="equipment") {
+        requireThat(quantity===1,"EQUIPMENT_QUANTITY");
+        requireThat(itemCount(account,rewardId)===0,"ALREADY_OWNED");
+      }
+      return {kind:"purchase",awardRef:null,rewardId,quantity,delta:-(item.price*quantity)};
+    });
+  }
+  function wallet(account) {
+    checkAccount(account);
+    return tx(false,()=>({balance:walletBalance(account),
+      inventory:Object.fromEntries(inventoryRows.all(account).map(r=>[r.reward_id,r.n]))}));
+  }
+  function recover(account,operationId) {
+    checkAccount(account);requireThat(match(operationId,OP),"BAD_OPERATION");
+    const row=byOp.get(operationId);
+    return row&&row.account===account?receipt(row):null;
+  }
+  function history(account,{after=0,limit=50}={}) {
+    checkAccount(account);requireThat(integer(after,0,Number.MAX_SAFE_INTEGER)&&integer(limit,1,100),"BAD_PAGE");
+    return historyRows.all(account,after,limit).map(receipt);
+  }
+  return Object.freeze({grantFixture,purchase,wallet,recover,history,close:()=>db.close()});
+}
+module.exports=Object.freeze({openLedger,LedgerError,LIMITS});
