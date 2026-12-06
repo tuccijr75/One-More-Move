@@ -104,16 +104,33 @@ function attachAscension({ledger,authenticated,requireThat,integer,exact}){
   const r=await run.dispatch(a);
   need(r.accepted,"ASCENSION_ILLEGAL_ACTION");return r.state;
  }
- async function start(token,x){
-  const request=startRequest(x),op=x.operationId;
-  return serial(()=>authenticated(token,(account,now)=>{
+ function startInside(account,now,op,request){
    const prior=retry(account,op,request);if(prior)return prior;
+   need(!ledger.activeRun(account),"ACTIVE_RUN");
    const inv=ledger.wallet(account).inventory,plan=rewards.createRun({mode:"ASCENSION",runId:request.runId,loadout:request.loadout,inventory:inv});
    need(plan.ok,plan.reason);
    const d={version:1,runId:request.runId,seed:request.seed,difficulty:request.difficulty,loadout:request.loadout,startAt:now,commands:[],state:null,last:request};
    d.state=engine(d,inv).snapshot();
    const r=ledger.reserveFixture({account,operationId:op,runId:d.runId,mode:"ASCENSION",catalogVersion:rewards.CATALOG_VERSION,loadout:d.loadout,snapshot:encode(d)});
    need(eq(r.slots,d.state.ascension.run.slots),"ASCENSION_SLOT_DRIFT");return view(r,d);
+ }
+ async function start(token,x){
+  const request=startRequest(x),op=x.operationId;
+  return serial(()=>authenticated(token,(account,now)=>startInside(account,now,op,request)));
+ }
+ // Allocate and reserve inside the same authenticated BEGIN IMMEDIATE.
+ // Exact retry reconstructs the original request, not a new run allocation.
+ async function startAllocated(token,x){
+  need(exact(x,["operationId","seed","difficulty","loadout"])&&opOK(x.operationId),"ASCENSION_REQUEST");
+  const validated=startRequest({...x,runId:1}),op=x.operationId;
+  return serial(()=>authenticated(token,(account,now)=>{
+   const prior=ledger.recover(account,op);
+   if(prior){
+    const d=decode(prior);need(d.last?.type==="start","OPERATION_CONFLICT");
+    return startInside(account,now,op,{...validated,runId:prior.runId});
+   }
+   need(!ledger.activeRun(account),"ACTIVE_RUN");
+   return startInside(account,now,op,{...validated,runId:ledger.nextRunId(account)});
   }));
  }
  async function command(token,x){
@@ -160,6 +177,20 @@ function attachAscension({ledger,authenticated,requireThat,integer,exact}){
   need(opOK(op),"BAD_OPERATION");
   return authenticated(token,account=>{const r=ledger.recover(account,op);return r?result(account,r):null});
  }
- return Object.freeze({start,command,state,recover});
+ // Read-only discovery. The elapsed sample is advisory display metadata;
+ // only command() evaluates the authoritative clock and commits state.
+ function discover(token){
+  return authenticated(token,(account,now)=>{
+   const r=ledger.activeRun(account);if(!r)return null;
+   const d=decode(r),elapsed=now-d.startAt;
+   need(Number.isSafeInteger(elapsed)&&elapsed>=d.state.clockMs,"ASCENSION_CLOCK");
+   const a=d.state.ascension;
+   return {run:view(r,d),timing:{elapsedMs:elapsed,catalogCooldownMs:Math.max(0,a.readyAt-elapsed),
+    focusCooldownMs:Math.max(0,d.state.rewardCooldownUntil-elapsed),
+    chargedThisTurn:a.lastSpentTurn===d.state.turns,
+    fixtureLimitReached:elapsed>MAX_MS||d.commands.length>=MAX_COMMANDS}};
+  });
+ }
+ return Object.freeze({start,startAllocated,command,state,recover,discover});
 }
 module.exports=Object.freeze({attachAscension});

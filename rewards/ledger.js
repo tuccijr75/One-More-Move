@@ -211,7 +211,7 @@ function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements
     checkAccount(account);requireThat(integer(after,0,Number.MAX_SAFE_INTEGER)&&integer(limit,1,100),"BAD_PAGE");
     return historyRows.all(account,after,limit).map(receipt);
   }
-  const ledger={grantFixture,purchase,wallet,shopView,recover,history,reserveFixture:runs.reserveFixture,commitFixture:runs.commitFixture,runState:runs.runState,availableInventory:runs.availableInventory,close:()=>db.close()};
+  const ledger={grantFixture,purchase,wallet,shopView,recover,history,reserveFixture:runs.reserveFixture,commitFixture:runs.commitFixture,runState:runs.runState,activeRun:runs.activeRun,nextRunId:runs.nextRunId,availableInventory:runs.availableInventory,close:()=>db.close()};
   if(issuer){
     const accounts=attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements,fixtureSettlement});
     ledger.accounts=accounts.api;

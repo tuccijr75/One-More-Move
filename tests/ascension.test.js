@@ -205,3 +205,40 @@ test("zero-turn portal shift cannot chain another charge in the same completed t
  a(rewards.planActivation(game(s),s.ascension.run,2,{position:target}).ok);
  const denied=await run.dispatch(reward(2,{position:target}));a.equal(denied.accepted,false);a.equal(denied.state.ascension.run.slots[2].remaining,1);
 });
+
+test("allocated start and active discovery are account-scoped and durable across sessions",async t=>{
+ const f=setup(t),x=link(f),y=link(f,2);equip(f,x,["demolition"]);equip(f,y,["demolition"]);
+ a.equal(f.l.ascension.discover(x.token),null);
+ const input={operationId:"op-asc-user-allocated-x",seed:777,difficulty:"standard",loadout:itemLoad("demolition")};
+ const first=await f.l.ascension.startAllocated(x.token,input);a.equal(first.runId,1);
+ a.deepEqual(await f.l.ascension.startAllocated(x.token,input),first);
+ a.equal(f.l.ascension.discover(y.token),null);
+ const yr=await f.l.ascension.startAllocated(y.token,{...input,operationId:"op-asc-user-allocated-y"});a.equal(yr.runId,1);
+ await reject(()=>f.l.ascension.startAllocated(x.token,{...input,operationId:"op-asc-user-allocated-other"}),"ACTIVE_RUN");
+ await reject(()=>f.l.ascension.startAllocated(x.token,{...input,seed:778}),"OPERATION_CONFLICT");
+ await reject(()=>f.l.ascension.startAllocated(x.token,{...input,runId:20}),"ASCENSION_REQUEST");
+ f.close(f.l);const l=f.open(),fresh=link(f,1,l);
+ a.deepEqual(l.ascension.discover(fresh.token).run,first);
+ const end=await cmd(f,fresh,first,{type:"abandon"},"allocated-close",l);a.equal(end.active,false);
+ a.equal(l.ascension.discover(fresh.token),null);
+ a.deepEqual(await l.ascension.startAllocated(fresh.token,input),first);
+ const next=await l.ascension.startAllocated(fresh.token,{...input,operationId:"op-asc-user-allocated-next"});a.equal(next.runId,2);
+ a.equal(l.ascension.discover(y.token).run.runId,1);
+});
+test("allocated start rejects unowned draft without burning run ID and serializes concurrent starts",async t=>{
+ const f=setup(t),x=link(f);
+ const input={operationId:"op-asc-user-alloc-a",seed:777,difficulty:"hard",loadout:itemLoad("demolition")};
+ await reject(()=>f.l.ascension.startAllocated(x.token,input),"NOT_OWNED");equip(f,x,["demolition"]);
+ const rival=f.open(),out=await Promise.allSettled([f.l.ascension.startAllocated(x.token,input),rival.ascension.startAllocated(x.token,{...input,operationId:"op-asc-user-alloc-b"})]);
+ a.equal(out.filter(v=>v.status==="fulfilled").length,1);a.equal(out.find(v=>v.status==="rejected").reason.code,"ACTIVE_RUN");
+ a.equal(f.l.ascension.discover(x.token).run.runId,1);a.deepEqual(f.l.accounts.availableInventory(x.token),{});
+});
+test("discovery samples server clock without changing revision, charges or Focus",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const first=await begin(f,x);
+ const spent=await cmd(f,x,first,reward(1,{position:asTile(first.state.walls[0])}),"discover-debit");
+ f.at(12000);let v=f.l.ascension.discover(x.token);a.deepEqual(v.run,spent);
+ a.equal(v.timing.elapsedMs,12000);a.equal(v.timing.catalogCooldownMs,18000);a.equal(v.timing.focusCooldownMs,0);a.equal(v.timing.fixtureLimitReached,false);
+ f.at(30000);v=f.l.ascension.discover(x.token);a.equal(v.timing.catalogCooldownMs,0);a.deepEqual(v.run,spent);
+ f.at(6*60*60*1000+1);v=f.l.ascension.discover(x.token);a.equal(v.timing.fixtureLimitReached,true);
+ f.l.accounts.logout(x.token);a.throws(()=>f.l.ascension.discover(x.token),e=>e.code==="SESSION_UNAVAILABLE");
+});

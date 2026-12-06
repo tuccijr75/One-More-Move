@@ -33,6 +33,7 @@ BEGIN SELECT RAISE(ABORT,'append-only'); END;
 `;
 function attachRuns({db,tx,checkAccount,requireThat,match,integer,exact,OP,byOp,itemCount,ownedInventory}) {
  const byRunOp=db.prepare("SELECT * FROM reward_run_event WHERE op=?");
+ const maxRun=db.prepare("SELECT max(run_id) AS id FROM reward_run_event WHERE account=?");
  const latest=db.prepare("SELECT * FROM reward_run_event WHERE account=? AND run_id=? ORDER BY revision DESC LIMIT 1");
  const active=db.prepare(`SELECT r.* FROM reward_run_event r WHERE r.account=? AND r.active=1
   AND r.revision=(SELECT max(x.revision) FROM reward_run_event x WHERE x.account=r.account AND x.run_id=r.run_id) LIMIT 2`);
@@ -48,6 +49,9 @@ function attachRuns({db,tx,checkAccount,requireThat,match,integer,exact,OP,byOp,
  function recoverRun(account,op){const row=byRunOp.get(op);return row&&row.account===account?receipt(row):null}
  function activeRow(account){const rows=active.all(account);requireThat(rows.length<=1,"RUN_INVARIANT");return rows[0]??null;}
  function runState(account,runId){checkAccount(account);requireThat(validRun(runId),"BAD_RUN");return tx(false,()=>{const row=latest.get(account,runId);return row?receipt(row):null})}
+ function activeRun(account){checkAccount(account);return tx(false,()=>{const r=activeRow(account);return r?receipt(r):null})}
+ // Internal allocation only; caller must reserve in the same write transaction.
+ function nextRunId(account){checkAccount(account);return tx(true,()=>{const id=maxRun.get(account).id??0;requireThat(integer(id,0,Number.MAX_SAFE_INTEGER-1),"RUN_ID_LIMIT");return id+1})}
  function availableInventory(account){
   checkAccount(account);return tx(false,()=>{const inv=ownedInventory(account),r=activeRow(account);
    if(r)for(const slot of JSON.parse(r.slots)){if(slot&&catalog[slot.id].kind==="consumable"&&slot.remaining){requireThat(inv[slot.id]>=1,"RUN_INVARIANT");if(--inv[slot.id]===0)delete inv[slot.id]}}
@@ -99,6 +103,6 @@ function attachRuns({db,tx,checkAccount,requireThat,match,integer,exact,OP,byOp,
    return {runId,revision:r.revision+1,kind,active:kind!=="close",slots,snapshot,debitId};
   });
  }
- return {byRunOp,recoverRun,runState,availableInventory,reserveFixture,commitFixture,hasActiveRun:account=>!!activeRow(account)};
+ return {byRunOp,recoverRun,runState,activeRun,nextRunId,availableInventory,reserveFixture,commitFixture,hasActiveRun:account=>!!activeRow(account)};
 }
 module.exports=Object.freeze({RUN_DDL,attachRuns});
