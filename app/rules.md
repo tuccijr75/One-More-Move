@@ -81,10 +81,12 @@ When I propose edits, I must:
 
 ### 2.5 Reward ownership & cooldown invariant
 
-- The player may hold **at most one** of each reward type at any time.
-- Rewards cannot be activated more than once every **30 seconds (global cooldown)**.
-- Cooldown applies across all reward types.
-- This invariant exists to preserve turn economy stability and prevent debt exploits.
+- Existing scheduled Focus rewards: retain at most one of each reward type and the existing shared 30-second Focus cooldown in every mode. Preserve existing Focus activation, timing and ownership behavior.
+- Ascension purchased catalog only (owner approval RWD-010A, 2026-12-06): a separate shared 30-second cooldown across charged catalog activations, independent of Focus; at most one charged activation per completed turn.
+- Spatial Anchor marking is free and exempt from the catalog cooldown and charged activation limit; a valid return consumes its charge and triggers the catalog cooldown.
+- Purchased consumables stack in account inventory; permanent equipment is individually owned at most once. An Ascension loadout permits at most one equipment and two distinct consumables, with no duplicate capability or combination of portal rewards. Equipment charges reset per run; purchased consumables are consumed only by a committed valid charged activation.
+- Preserve existing canonical death/escape adjudication; catalog-assisted escape from an otherwise terminal no-escape state is not authorized. Preserve zero-turn portal advancement and full stage wall reroll.
+- These Ascension rules govern isolated development and do not authorize production integration, ranked use, pricing changes, real grants or publication.
 
 
 ## 3) Architecture Rules (How We Structure the Code)
