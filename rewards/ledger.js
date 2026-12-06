@@ -9,7 +9,8 @@ const LIMITS = Object.freeze({ balance: 1000000000, quantity: 10000, purchase: 1
 const ACCOUNT = /^test-[a-z0-9-]{1,48}$/;
 const OP = /^op-[a-z0-9-]{1,80}$/;
 const AWARD = /^fixture-[a-z0-9-]{1,80}$/;
-const SCHEMA = 1;
+const SCHEMA = 2;
+const {RUN_DDL,attachRuns}=require("./runs.js");
 const APP_ID = 0x4f4d4d52;
 class LedgerError extends Error {
   constructor(code) { super(code); this.name="LedgerError"; this.code=code; }
@@ -62,9 +63,23 @@ function openLedger(filename,{busyMs=1000}={}) {
       const version=db.prepare("PRAGMA user_version").get().user_version;
       const objects=db.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").get().n;
       if(app===0&&version===0&&objects===0) {
-        db.exec(DDL);
+        db.exec(DDL+RUN_DDL);
         db.exec("PRAGMA application_id="+APP_ID+"; PRAGMA user_version="+SCHEMA);
-      } else requireThat(app===APP_ID&&version===SCHEMA,"WRONG_DATABASE");
+      } else {
+        requireThat(app===APP_ID&&(version===1||version===SCHEMA),"WRONG_DATABASE");
+        if(version===1) {
+          // Check the exact old schema before upgrading; unrelated or altered
+          // databases must not be migrated by the synthetic adapter.
+          const expected=new DatabaseSync(":memory:");
+          const query="SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name";
+          try {
+            expected.exec(DDL);
+            requireThat(JSON.stringify(db.prepare(query).all())===JSON.stringify(expected.prepare(query).all()),"WRONG_DATABASE");
+          } finally {expected.close();}
+          db.exec(RUN_DDL);
+          db.exec("PRAGMA user_version="+SCHEMA);
+        }
+      }
     });
     db.exec("PRAGMA synchronous=FULL");
   } catch(error) { db.close(); throw error; }
@@ -73,12 +88,15 @@ function openLedger(filename,{busyMs=1000}={}) {
   const byAward=db.prepare("SELECT 1 AS found FROM reward_journal WHERE award_ref=?");
   const sumBalance=db.prepare("SELECT coalesce(sum(delta),0) AS n FROM reward_journal WHERE account=?");
   const sumItem=db.prepare("SELECT coalesce(sum(quantity),0) AS n FROM reward_journal WHERE account=? AND reward_id=?");
+  const consumed=db.prepare("SELECT count(*) AS n FROM reward_run_event WHERE account=? AND debit_id=?");
   const inventoryRows=db.prepare("SELECT reward_id,sum(quantity) AS n FROM reward_journal WHERE account=? AND kind='purchase' GROUP BY reward_id ORDER BY reward_id");
   const insert=db.prepare("INSERT INTO reward_journal(op,account,request,kind,award_ref,reward_id,quantity,delta,balance_after,inventory_after) VALUES(?,?,?,?,?,?,?,?,?,?)");
   const historyRows=db.prepare("SELECT * FROM reward_journal WHERE account=? AND seq>? ORDER BY seq LIMIT ?");
   const walletBalance=account=>sumBalance.get(account).n;
-  const itemCount=(account,id)=>sumItem.get(account,id).n;
+  const itemCount=(account,id)=>sumItem.get(account,id).n-consumed.get(account,id).n;
+  const ownedInventory=account=>Object.fromEntries(inventoryRows.all(account).map(r=>[r.reward_id,r.n-consumed.get(account,r.reward_id).n]).filter(([,n])=>n>0));
   function checkAccount(account) { requireThat(match(account,ACCOUNT),"SYNTHETIC_ACCOUNT_REQUIRED"); }
+  const runs=attachRuns({db,tx,checkAccount,requireThat,match,integer,exact,OP,byOp,itemCount,ownedInventory});
   function receipt(row) {
     return {sequence:row.seq,operationId:row.op,kind:row.kind,delta:row.delta,balanceAfter:row.balance_after,
       rewardId:row.reward_id,quantity:row.quantity,inventoryAfter:row.inventory_after,awardRef:row.award_ref};
@@ -87,6 +105,7 @@ function openLedger(filename,{busyMs=1000}={}) {
     checkAccount(account);
     requireThat(match(operationId,OP),"BAD_OPERATION");
     return tx(true,()=>{
+      requireThat(!runs.byRunOp.get(operationId),"OPERATION_CONFLICT");
       const prior=byOp.get(operationId);
       if(prior) {
         requireThat(prior.account===account&&prior.request===request,"OPERATION_CONFLICT");
@@ -134,17 +153,17 @@ function openLedger(filename,{busyMs=1000}={}) {
   function wallet(account) {
     checkAccount(account);
     return tx(false,()=>({balance:walletBalance(account),
-      inventory:Object.fromEntries(inventoryRows.all(account).map(r=>[r.reward_id,r.n]))}));
+      inventory:ownedInventory(account)}));
   }
   function recover(account,operationId) {
     checkAccount(account);requireThat(match(operationId,OP),"BAD_OPERATION");
     const row=byOp.get(operationId);
-    return row&&row.account===account?receipt(row):null;
+    return row?row.account===account?receipt(row):null:runs.recoverRun(account,operationId);
   }
   function history(account,{after=0,limit=50}={}) {
     checkAccount(account);requireThat(integer(after,0,Number.MAX_SAFE_INTEGER)&&integer(limit,1,100),"BAD_PAGE");
     return historyRows.all(account,after,limit).map(receipt);
   }
-  return Object.freeze({grantFixture,purchase,wallet,recover,history,close:()=>db.close()});
+  return Object.freeze({grantFixture,purchase,wallet,recover,history,reserveFixture:runs.reserveFixture,commitFixture:runs.commitFixture,runState:runs.runState,availableInventory:runs.availableInventory,close:()=>db.close()});
 }
 module.exports=Object.freeze({openLedger,LedgerError,LIMITS});
