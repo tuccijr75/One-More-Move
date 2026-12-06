@@ -128,6 +128,8 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
  function recover(token,operationId){return authenticated(token,account=>ledger.recover(account,operationId))}
  function history(token,page){return authenticated(token,account=>ledger.history(account,page))}
  function wallet(token){return authenticated(token,account=>ledger.wallet(account))}
+ // Trusted offline coordinator only; never expose this association to a renderer.
+ function shopContext(token){return authenticated(token,account=>({accountId:account,...ledger.shopView(account)}))}
  function availableInventory(token){return authenticated(token,account=>ledger.availableInventory(account))}
  function rotate(token){return authenticated(token,(a,now,h,s)=>{
   run("UPDATE reward_session SET revoked=? WHERE hash=?",now,h);
@@ -153,6 +155,6 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
    return {held:true};
   });
  }
- return {api:Object.freeze({issueChallenge,completeLink,wallet,purchase,recover,history,availableInventory,rotate,logout,revokeAll}),holdFixture,time,authenticated};
+ return {api:Object.freeze({issueChallenge,completeLink,wallet,purchase,recover,history,availableInventory,shopContext,rotate,logout,revokeAll}),holdFixture,time,authenticated};
 }
 module.exports=Object.freeze({ACCOUNT_DDL,issuerContract,attachAccounts});

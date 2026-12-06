@@ -99,6 +99,6 @@ function attachRuns({db,tx,checkAccount,requireThat,match,integer,exact,OP,byOp,
    return {runId,revision:r.revision+1,kind,active:kind!=="close",slots,snapshot,debitId};
   });
  }
- return {byRunOp,recoverRun,runState,availableInventory,reserveFixture,commitFixture};
+ return {byRunOp,recoverRun,runState,availableInventory,reserveFixture,commitFixture,hasActiveRun:account=>!!activeRow(account)};
 }
 module.exports=Object.freeze({RUN_DDL,attachRuns});
