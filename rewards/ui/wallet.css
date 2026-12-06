@@ -1,9 +1,11 @@
-.omm-wallet{box-sizing:border-box;max-width:40rem;margin:0 auto;padding:1rem;color:#f4f4f4;background:#151515;font:inherit;border:1px solid #555;border-radius:.5rem}
+/* Same canonical game theme as the reward store; host loads app/style.css. */
+.omm-wallet{box-sizing:border-box;max-width:40rem;margin:0 auto;padding:1rem;color:var(--text);background:linear-gradient(180deg,var(--panel),var(--panel-deep));font-family:var(--font);border:1px solid var(--border)}
 .omm-wallet h2,.omm-wallet h3{margin:.25rem 0 .75rem}
-.omm-wallet-balance{font-size:2rem;font-weight:700;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.omm-wallet h2{text-transform:uppercase;letter-spacing:1px}
+.omm-wallet-balance{font-family:var(--mono);font-size:2rem;font-weight:700;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .omm-wallet-history{padding-left:1.5rem;overflow-wrap:anywhere}
-.omm-wallet-history li{padding:.65rem 0;border-bottom:1px solid #555}
+.omm-wallet-history li{padding:.65rem 0;border-bottom:1px solid var(--border)}
 .omm-wallet-actions{display:flex;flex-wrap:wrap;gap:.5rem}
-.omm-wallet button{min-height:44px;padding:.5rem .8rem;color:#fff;background:#292929;border:1px solid #aaa;border-radius:.25rem;font:inherit;cursor:pointer}
-.omm-wallet button:focus-visible{outline:3px solid #fff;outline-offset:3px}
+.omm-wallet button{min-height:44px}
+.omm-wallet button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .omm-wallet button:disabled{opacity:.55;cursor:default}

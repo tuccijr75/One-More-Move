@@ -92,14 +92,17 @@ const OMMShop=(()=>{
   const doc=root.ownerDocument,fmt=n=>n.toLocaleString("en-US");
   const el=(tag,text,cls)=>{const n=doc.createElement(tag);if(text!==null&&text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
   const button=(text,fn)=>{const n=el("button",text);n.type="button";n.addEventListener("click",fn);return n};
-  const section=el("section",null,"omm-shop"),header=el("header"),h=el("h2","Rewards"),balance=el("p","—","omm-shop-balance"),status=el("p"),notice=el("p");
+  const section=el("section",null,"omm-shop"),header=el("header"),h=el("h2","Reward Store"),balance=el("p","—","omm-shop-balance"),status=el("p"),notice=el("p");
   status.setAttribute("role","status");notice.setAttribute("role","status");notice.setAttribute("aria-live","polite");
   const nav=el("div",null,"omm-shop-actions"),list=el("div",null,"omm-shop-grid"),confirm=el("section",null,"omm-shop-confirm"),pending=el("section",null,"omm-shop-pending"),draft=el("section",null,"omm-shop-draft");
   let tab="all",s=controller.getState(),lastQuote=null,returnFocus=null;
   const filters=[["all","All rewards"],["equipment","Equipment"],["consumable","Consumables"],["inventory","My inventory"]];
   const tabs=filters.map(([id,label])=>{const b=button(label,()=>{tab=id;controller.cancel();render(controller.getState());b.focus()});b.setAttribute("aria-pressed","false");nav.append(b);return [id,b]});
   const refresh=button("Refresh",()=>controller.refresh());nav.append(refresh);
-  header.append(h,balance,status,notice);section.append(header,nav,confirm,pending,draft,list);root.replaceChildren(section);
+  // Reuse the game HUD wordmark and canonical app/style.css tokens.
+  const masthead=el("div",null,"omm-shop-masthead"),brand=el("div",null,"hud-title omm-shop-brand");
+  brand.append(el("span","ONE MORE"),el("span","MOVE"));
+  masthead.append(brand,h,balance);header.append(masthead,status,notice);section.append(header,nav,confirm,pending,draft,list);root.replaceChildren(section);
   function render(next){
    s=next;const focused=doc.activeElement,focusKey=focused?.getAttribute?.("data-shop-focus");
    section.setAttribute("aria-busy",String(s.busy));balance.textContent=s.balance===null?"—":fmt(s.balance)+" MC";
@@ -117,7 +120,7 @@ const OMMShop=(()=>{
    const items=s.items.filter(i=>tab==="all"||tab===i.kind||tab==="inventory"&&i.owned>0);
    if(s.status==="connected"&&!items.length)list.append(el("p",tab==="inventory"?"No owned rewards yet. Browse the shop to find items.":"No items."));
    for(const i of items){
-    const card=el("article",null,"omm-shop-item");card.append(el("h3",i.name),el("p",i.kind==="equipment"?"Permanent equipment · "+i.uses+" charge"+(i.uses===1?"":"s")+" per run":"Consumable · one use"),el("p",i.description),el("p",fmt(i.price)+" MC"),el("p","Owned "+i.owned+" · Available "+i.available+(i.reserved?" · Reserved "+i.reserved:"")));
+    const card=el("article",null,"omm-shop-item");card.append(el("h3",i.name),el("p",i.kind==="equipment"?"Permanent equipment · "+i.uses+" charge"+(i.uses===1?"":"s")+" per run":"Consumable · one use"),el("p",i.description),el("p",fmt(i.price)+" MC","omm-shop-price"),el("p","Owned "+i.owned+" · Available "+i.available+(i.reserved?" · Reserved "+i.reserved:"")));
     const owned=i.kind==="equipment"&&i.owned>0,cap=owned?0:Math.min(i.kind==="equipment"?1:100,10000-i.owned,Math.floor(s.balance/i.price));
     const label=el("label","Quantity "),qty=el("input");qty.type="number";qty.min="1";qty.max=String(Math.max(1,cap));qty.step="1";qty.value="1";qty.disabled=s.busy||!!s.pending||cap<1||i.kind==="equipment";qty.setAttribute("aria-label","Quantity for "+i.name);qty.addEventListener("input",()=>qty.setCustomValidity(""));label.append(qty);
     const buy=button(owned?"Owned":cap<1?"Unavailable":"Review purchase",()=>{if(!controller.quote(i.id,Number(qty.value))){qty.setCustomValidity?.("Choose an affordable whole quantity.");qty.reportValidity?.()}});

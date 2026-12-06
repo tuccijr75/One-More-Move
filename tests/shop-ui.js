@@ -12,6 +12,14 @@
  try{
   OMMShop.mountShop(root,shop);await shop.setAccess(adapter);
   assert(root.querySelectorAll("article").length===11,"all catalog cards");
+  const theme=getComputedStyle(document.documentElement),store=root.querySelector(".omm-shop");
+  assert(getComputedStyle(store).backgroundColor==="rgb(8, 11, 14)"&&theme.getPropertyValue("--bg").trim()==="#080b0e","canonical game background");
+  assert(getComputedStyle(store).color==="rgb(234, 246, 255)"&&getComputedStyle(store).fontFamily===getComputedStyle(document.body).fontFamily,"canonical game text and typography");
+  const brand=root.querySelector(".omm-shop-brand");
+  assert(brand.classList.contains("hud-title")&&[...brand.children].map(n=>n.textContent).join(" ")==="ONE MORE MOVE"&&getComputedStyle(brand).fontWeight==="850","canonical HUD wordmark");
+  const native=document.createElement("button");native.textContent="Reference";document.body.append(native);
+  assert(getComputedStyle(button("Refresh")).backgroundImage===getComputedStyle(native).backgroundImage&&getComputedStyle(button("Refresh")).borderColor===getComputedStyle(native).borderColor,"canonical button treatment");native.remove();
+  assert(getComputedStyle(root.querySelector(".omm-shop-balance")).fontFamily.includes("JetBrains Mono")&&getComputedStyle(root.querySelector(".omm-shop-price")).fontFamily===getComputedStyle(root.querySelector(".omm-shop-balance")).fontFamily,"canonical numeric font");
   assert(root.querySelector(".omm-shop-balance").textContent==="5,000 MC","authoritative balance");
   for(const width of [360,768,1200]){
    root.style.width=width+"px";const s=root.querySelector(".omm-shop");
