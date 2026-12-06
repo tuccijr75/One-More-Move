@@ -316,3 +316,82 @@ test("E2 historic receipt recovery returns latest terminal state, not old board"
  const c=s.j.bindAscension(f.l.accounts,f.l.ascension,x.token),out=await c.setConnected(true);
  a.equal(out.outcome,"confirmed");a.equal(out.latest.revision,end.revision);a.equal(out.latest.active,false);a.equal(out.current,null);
 });
+
+const UI=require("../rewards/ui/ascension.js");
+function bindUI(f,j,x,service=f.l.ascension){return {shop:j.bind(f.l.accounts,x.token),run:j.bindAscension(f.l.accounts,service,x.token)}}
+test("E3 actual authenticated loadout, reservation, target validation, cooldown and terminal readback",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition","barricade","repulsion-core","shockwave","portal-shift","rift-manipulator"]);
+ const s=localJournal(t,f),ui=UI.createAscension({now:()=>f.now()-BASE});t.after(()=>ui.dispose());
+ a(await ui.setAccess(bindUI(f,s.j,x)));a.equal(ui.getState().inventory.demolition,1);
+ a.equal(ui.select("repulsion-core",["shockwave"]),false);
+ a.equal(ui.select("rift-manipulator",["portal-shift"]),false);
+ a(ui.select("repulsion-core",["demolition","barricade"]));a(await ui.start(777));
+ let state=ui.getState(),r=state.run;a.equal(r.slots[0].remaining,2);a.equal(r.slots[1].remaining,1);
+ a.equal(f.l.accounts.availableInventory(x.token).demolition,undefined);a.equal(Object.hasOwn(r,"operationId"),false);
+ a(ui.choose(1));const options=ui.getState().target.options;a(options.length);a(options.every(o=>r.state.walls.includes(o.position.x+","+o.position.y)));
+ a.equal(await ui.point(r.state.player),false);a.equal(f.l.ascension.discover(x.token).run.revision,r.revision);
+ ui.cancel();a.equal(ui.getState().target,null);a.equal(f.l.accounts.wallet(x.token).inventory.demolition,1);
+ a(ui.choose(1));a(await ui.chooseTarget(options[0]));state=ui.getState();a.equal(state.run.slots[1].remaining,0);a.equal(ui.clock().catalog,30000);a.equal(ui.clock().focus,0);
+ a.equal(ui.choose(2),false);a.equal(await ui.dispatch({type:"reward",slot:2,target:{position:{x:1,y:1}}}),false);
+ f.at(30000);a.equal(ui.clock().catalog,0);a(await ui.refresh());a(ui.choose(2));ui.cancel();
+ a.equal(await ui.dispatch({type:"abandon"}),false);ui.abandon();a(await ui.dispatch({type:"abandon"}));
+ a.equal(ui.getState().run.active,false);a.equal(ui.getState().inventory.barricade,1);a.equal(ui.getState().inventory.demolition,undefined);a.equal(ui.getState().inventory["repulsion-core"],1);
+});
+test("E3 free mark and return use the canonical planner, not a second reward rule",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["spatial-anchor","demolition"]);const s=localJournal(t,f),ui=UI.createAscension({now:()=>f.now()-BASE});t.after(()=>ui.dispose());
+ a(await ui.setAccess(bindUI(f,s.j,x)));a(ui.select("spatial-anchor",["demolition"]));a(await ui.start(777));
+ const r=ui.getState().run;a(ui.choose(0));a.deepEqual(ui.getState().target.options,[{action:"mark"}]);a(await ui.chooseTarget({action:"mark"}));a.equal(ui.getState().run.state.turns,r.state.turns);a.equal(ui.getState().run.slots[0].remaining,1);a.equal(ui.clock().catalog,0);
+ f.at(1000);a(await ui.dispatch(move("R")));f.at(2000);a(ui.choose(0));a.deepEqual(ui.getState().target.options,[{action:"return"}]);a(await ui.chooseTarget({action:"return"}));a.equal(ui.getState().run.slots[0].remaining,0);a.equal(ui.clock().catalog,30000);
+ a.equal(f.l.accounts.wallet(x.token).inventory["spatial-anchor"],1);
+});
+test("E3 architect two-stage advisory choices, no mutation on preview and invalid movement",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["architect-gauntlet"]);const s=localJournal(t,f),ui=UI.createAscension({now:()=>f.now()-BASE});t.after(()=>ui.dispose());
+ await ui.setAccess(bindUI(f,s.j,x));a(ui.select("architect-gauntlet",[]));a(await ui.start(777));const r=ui.getState().run;
+ a.equal(await ui.dispatch({type:"move",dx:9,dy:0}),false);a(ui.choose(0));const from=ui.getState().target.options[0];a(from.from);a(await ui.chooseTarget(from));const dest=ui.getState().target.options[0];a(dest.position);a.deepEqual(dest.from,from.from);a.equal(f.l.ascension.discover(x.token).run.revision,r.revision);
+ a(await ui.chooseTarget(dest));a.equal(ui.getState().run.slots[0].remaining,2);a.equal(ui.getState().run.state.walls.includes(from.from.x+","+from.from.y),false);a(ui.getState().run.state.walls.includes(dest.position.x+","+dest.position.y));
+});
+test("E3 uncertain response preserves board and exact coordinator recovery; stale session completion ignored",async t=>{
+ const f=setup(t),x=link(f),y=link(f,2);equip(f,x,["demolition"]);equip(f,y,["snare"]);const s=localJournal(t,f);
+ let lost=true;const service={...f.l.ascension,async command(token,input){const r=await f.l.ascension.command(token,input);if(lost)throw Error("response lost");return r}};
+ const ui=UI.createAscension({now:()=>f.now()-BASE});t.after(()=>ui.dispose());await ui.setAccess(bindUI(f,s.j,x,service));a(ui.select(null,["demolition"]));a(await ui.start(777));const r=ui.getState().run;
+ a(ui.choose(1));const target=ui.getState().target.options[0];a.equal(await ui.chooseTarget(target),false);a.equal(ui.getState().pending,true);a.equal(ui.getState().run.revision,r.revision);
+ a.equal(await ui.dispatch(move("R")),false);lost=false;a(await ui.connection(true));a.equal(ui.getState().run.slots[1].remaining,0);a.equal(ui.getState().pending,false);a.deepEqual(f.l.accounts.wallet(x.token).inventory,{});
+ let release;const delayed={shop:{view:()=>({available:{},activeRun:false,pending:null,catalogVersion:1})},run:{start:()=>{},command:()=>{},setConnected:()=>new Promise(resolve=>release=resolve)}};
+ const p=ui.setAccess(delayed);a(await ui.setAccess(bindUI(f,s.j,y)));release({outcome:"none",current:null});a.equal(await p,false);a.equal(ui.getState().inventory.snare,1);a.equal(ui.getState().run,null);
+});
+test("E3 server-derived completed-turn lock cannot be bypassed by display clock; free anchor remains selectable",async()=>{
+ const r=head("spatial-anchor").snapshot(),view={runId:1,active:true,revision:1,digest:"a".repeat(64),slots:r.ascension.run.slots,state:r};
+ const clock={catalog:18000,focus:0,turn:true};
+ a.deepEqual(UI.choices(view,0,null,clock),[{action:"mark"}]);
+ const s=head("demolition").snapshot(),other={...view,slots:s.ascension.run.slots,state:s};
+ a.deepEqual(UI.choices(other,1,null,{catalog:0,focus:0,turn:true}),[]);a(UI.choices(other,1,null,{catalog:0,focus:1000,turn:false}).length);
+});
+
+test("E3 reconnect during an in-flight operation queues one recovery after completion",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const s=localJournal(t,f),ui=UI.createAscension({now:()=>f.now()-BASE});t.after(()=>ui.dispose());
+ let release,attempts=0;const service={...f.l.ascension,async command(token,input){attempts++;const receipt=await f.l.ascension.command(token,input);if(attempts===1){await new Promise(r=>release=r);throw Error("lost response")}return receipt}};
+ await ui.setAccess(bindUI(f,s.j,x,service));a(ui.select(null,["demolition"]));a(await ui.start(777));a(ui.choose(1));const p=ui.chooseTarget(ui.getState().target.options[0]);
+ while(!release)await new Promise(r=>setTimeout(r,1));
+ await ui.connection(false);await ui.connection(true);await ui.connection(true);release();a.equal(await p,false);
+ for(let i=0;i<100&&(ui.getState().busy||ui.getState().pending);i++)await new Promise(r=>setTimeout(r,5));
+ a.equal(attempts,2);a.equal(ui.getState().pending,false);a.equal(ui.getState().run.slots[1].remaining,0);a.deepEqual(f.l.accounts.wallet(x.token).inventory,{});
+});
+
+test("E3 all catalog effect target shapes agree with natural canonical activation fixtures",async()=>{
+ for(const id of Object.keys(rewards.catalog)){
+  if(id==="spatial-anchor")continue;
+  const {s,slot,target}=await findActivation(id);
+  const view={runId:s.ascension.run.runId,active:true,state:s,slots:s.ascension.run.slots};
+  const clock={catalog:0,focus:0,turn:false};
+  const options=UI.choices(view,slot,target.from??null,clock);
+  a(options.some(t=>JSON.stringify(t)===JSON.stringify(target)),id+" target");
+  a(UI.plan(view,slot,target,clock),id+" plan");
+  a(!UI.plan(view,slot,target,{...clock,turn:true}),id+" turn lock");
+ }
+});
+test("E3 unavailable or malformed inventory does not fabricate balance or enable start",async()=>{
+ const ui=UI.createAscension({now:()=>0});
+ const bad={shop:{view:()=>({available:{demolition:-1},activeRun:false,pending:null,catalogVersion:1})},run:{start:()=>{throw Error("unexpected")},command:()=>{},setConnected:()=>({outcome:"none",current:null})}};
+ a.equal(await ui.setAccess(bad),false);a.equal(ui.getState().status,"unavailable");a.equal(ui.getState().inventory,null);a.equal(await ui.start(777),false);
+ await ui.setAccess(null);a.equal(ui.getState().status,"disconnected");a.equal(ui.getState().inventory,null);ui.dispose();
+});
