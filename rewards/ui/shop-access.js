@@ -5,9 +5,11 @@ const {DatabaseSync}=require("node:sqlite");
 const {randomUUID}=require("node:crypto");
 const {CATALOG_VERSION,catalog}=require("../../app/rewards.js");
 const {LedgerError,LIMITS}=require("../ledger.js");
+const {createLocalPlay,encodeLocal,decodeLocal}=require("../local-play.js");
 const APP=0x4f4d4d50;
 const DDL="CREATE TABLE pending_purchase(account TEXT PRIMARY KEY, op TEXT NOT NULL UNIQUE, reward_id TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 100), version INTEGER NOT NULL, total INTEGER NOT NULL CHECK(total>0)) STRICT;";
 const RUN_DDL="CREATE TABLE pending_ascension(account TEXT PRIMARY KEY, op TEXT NOT NULL UNIQUE, kind TEXT NOT NULL CHECK(kind IN (\'start\',\'command\')), request TEXT NOT NULL CHECK(length(request)<=4096 AND json_valid(request))) STRICT;";
+const LOCAL_DDL="CREATE TABLE local_ascension(account TEXT PRIMARY KEY, body TEXT NOT NULL CHECK(json_valid(body)), digest TEXT NOT NULL CHECK(length(digest)=64)) STRICT;";
 const fail=code=>{throw new LedgerError(code)};
 const check=(ok,code)=>{if(!ok)fail(code)};
 function openPurchaseJournal(filename){
@@ -21,15 +23,51 @@ function openPurchaseJournal(filename){
    const id=db.prepare("PRAGMA application_id").get().application_id,v=db.prepare("PRAGMA user_version").get().user_version;
    const q="SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name";
    const rows=db.prepare(q).all();
-   if(id===0&&v===0&&rows.length===0)db.exec(DDL+RUN_DDL+"PRAGMA application_id="+APP+"; PRAGMA user_version=2;");
+   if(id===0&&v===0&&rows.length===0)db.exec(DDL+RUN_DDL+LOCAL_DDL+"PRAGMA application_id="+APP+"; PRAGMA user_version=3;");
    else {
-    const expected=new DatabaseSync(":memory:");try{expected.exec(DDL+(v===2?RUN_DDL:""));check(id===APP&&(v===1||v===2)&&JSON.stringify(rows)===JSON.stringify(expected.prepare(q).all()),"PENDING_SCHEMA")}finally{expected.close()}
-    if(v===1)db.exec(RUN_DDL+"PRAGMA user_version=2;");
+    const expected=new DatabaseSync(":memory:");try{expected.exec(DDL+(v>=2?RUN_DDL:"")+(v===3?LOCAL_DDL:""));check(id===APP&&[1,2,3].includes(v)&&JSON.stringify(rows)===JSON.stringify(expected.prepare(q).all()),"PENDING_SCHEMA")}finally{expected.close()}
+    if(v<3)db.exec((v===1?RUN_DDL:"")+LOCAL_DDL+"PRAGMA user_version=3;");
    }
   });
  }catch(e){db.close();throw e}
  const read=db.prepare("SELECT * FROM pending_purchase WHERE account=?"),insert=db.prepare("INSERT INTO pending_purchase VALUES(?,?,?,?,?,?)"),remove=db.prepare("DELETE FROM pending_purchase WHERE account=? AND op=?");
  const runRead=db.prepare("SELECT * FROM pending_ascension WHERE account=?"),runInsert=db.prepare("INSERT INTO pending_ascension VALUES(?,?,?,?)"),runRemove=db.prepare("DELETE FROM pending_ascension WHERE account=? AND op=?");
+ const localRead=db.prepare("SELECT body,digest FROM local_ascension WHERE account=?"),localInsert=db.prepare("INSERT INTO local_ascension VALUES(?,?,?)"),localUpdate=db.prepare("UPDATE local_ascension SET body=?,digest=? WHERE account=? AND digest=?");
+ // Internal host-only fixture binding. No credentials or private account IDs
+ // are passed to a renderer. A real persisted identity binding remains gated.
+ function localAccount(account){check(typeof account==="string"&&/^test-[a-z0-9-]{1,48}$/.test(account),"SESSION_UNAVAILABLE");return account}
+ function readLocal(account){const row=localRead.get(account);return row?{digest:row.digest,data:decodeLocal(account,row)}:null}
+ function writeLocal(account,expected,data){
+  const next=encodeLocal(account,data);
+  if(expected===null){check(!localRead.get(account),"LOCAL_STALE");localInsert.run(account,next.body,next.digest)}
+  else check(localUpdate.run(next.body,next.digest,account,expected).changes===1,"LOCAL_STALE");
+  return {digest:next.digest,data};
+ }
+ function saveLocal(account,expected,data){return tx(()=>writeLocal(account,expected,data))}
+ function acceptVerified(c){
+  const account=localAccount(c.accountId);
+  return tx(()=>{
+   check(!c.activeRun&&!runRead.get(account),"LEGACY_RUN_PENDING");
+   const old=readLocal(account),data=old?.data??{version:1,inventory:{},uses:[],sequence:0,run:null};
+   // An unacknowledged use must not be erased or counted twice by a stale or
+   // conflicting ownership refresh. This is a fixture-only conservative gate;
+   // actual acknowledged-use settlement and device allocation are not here.
+   const required={};
+   for(const u of data.uses)required[u.rewardId]=(required[u.rewardId]??0)+1;
+   if(data.run?.active)for(const slot of data.run.state.ascension.run.slots)if(slot&&(catalog[slot.id].kind==="equipment"||slot.remaining>0))required[slot.id]=(required[slot.id]??0)+1;
+   for(const [id,n] of Object.entries(required))check(Number.isSafeInteger(c.available?.[id])&&c.available[id]>=n,"LOCAL_INVENTORY_CONFLICT");
+   writeLocal(account,old?.digest??null,{...data,inventory:c.available});
+  });
+ }
+ function cacheVerified(accounts,token){acceptVerified(accounts.shopContext(token))}
+ function resumeLocal(account,{now=Date.now}={}){
+  localAccount(account);check(readLocal(account),"LOCAL_NOT_VERIFIED");
+  return createLocalPlay({read:()=>readLocal(account),commit:(digest,data)=>saveLocal(account,digest,data),now});
+ }
+ function bindLocal(accounts,token,options){
+  const c=accounts.shopContext(token),account=localAccount(c.accountId);
+  acceptVerified(c);return resumeLocal(account,options);
+ }
  const project=r=>r?Object.freeze({rewardId:r.reward_id,quantity:r.quantity,catalogVersion:r.version,total:r.total}):null;
  const req=r=>({operationId:r.op,rewardId:r.reward_id,quantity:r.quantity,catalogVersion:r.version});
  const publicView=(c,r)=>({balance:c.balance,inventory:c.inventory,available:c.available,activeRun:c.activeRun,pending:project(r),catalogVersion:CATALOG_VERSION});
@@ -125,7 +163,7 @@ function openPurchaseJournal(filename){
    const request=kind==="start"?ascension.prepareStart(raw):ascension.prepareCommand(raw);
    const encoded=JSON.stringify(request);
    check(encoded.length<=4096,"ASCENSION_REQUEST");
-   tx(()=>{check(!read.get(account),"PENDING_PURCHASE");check(!pending(),"PENDING_ASCENSION");runInsert.run(account,request.operationId,kind,encoded)});
+   tx(()=>{check(!localRead.get(account),"LOCAL_EXECUTION_EXISTS");check(!read.get(account),"PENDING_PURCHASE");check(!pending(),"PENDING_ASCENSION");runInsert.run(account,request.operationId,kind,encoded)});
    return connected?reconcile():Promise.resolve({outcome:"pending",pending:summary()});
   }
   return Object.freeze({pending:summary,start:input=>submit("start",input),command:input=>submit("command",input),
@@ -134,6 +172,6 @@ function openPurchaseJournal(filename){
    setConnected(value){check(typeof value==="boolean"&&!disposed,"SESSION_UNAVAILABLE");connected=value;return value?reconcile():Promise.resolve({outcome:"pending",pending:summary()})},
    dispose(){disposed=true;connected=false}});
  }
- return Object.freeze({bind,bindAscension,close(){if(!closed){closed=true;db.close()}}});
+ return Object.freeze({bind,bindAscension,bindLocal,resumeLocal,cacheVerified,close(){if(!closed){closed=true;db.close()}}});
 }
 module.exports=Object.freeze({openPurchaseJournal});

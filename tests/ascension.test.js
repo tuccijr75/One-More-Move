@@ -405,3 +405,100 @@ test("E3 store purchase during active run changes ownership but not the run or l
  a.deepEqual(f.l.ascension.discover(x.token).run,r);a.deepEqual(ui.getState().run.slots,r.slots);
  a.equal(ui.select(null,["snare"]),false);
 });
+
+function localWire(view,action){const r=view.run;return {runId:r.runId,expectedRevision:r.revision,expectedDigest:r.digest,action}}
+test("F local execution continues after connection loss and restart without any account call",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition","barricade","spatial-anchor"]);const j=localJournal(t,f);
+ let calls=0,offline=false;
+ const accounts={shopContext(token){calls++;if(offline)throw Error("network unavailable");return f.l.accounts.shopContext(token)}};
+ const local=j.j.bindLocal(accounts,x.token,{now:()=>f.now()});offline=true;const count=calls;
+ let v=await local.start({seed:777,difficulty:"standard",loadout:{equipment:"spatial-anchor",consumables:["demolition","barricade"]}});
+ a.equal(v.available.demolition,undefined);a.equal(v.inventory.demolition,1);
+ const mark=await local.command(localWire(v,reward(0,{action:"mark"})));a(mark.accepted);v=mark.view;a.equal(v.pendingConsumption,0);a.equal(v.run.slots[0].remaining,1);
+ f.at(1000);const result=await local.command(localWire(v,reward(1,{position:asTile(v.run.state.walls[0])})));a(result.accepted);v=result.view;
+ a.equal(v.pendingConsumption,1);a.equal(v.inventory.demolition,undefined);a.equal(v.run.slots[1].remaining,0);a.equal(v.timing.catalogCooldownMs,30000- (v.run.state.clockMs-1000));
+ const use=local.pendingUses()[0],before=v.run;local.dispose();j.j.close();
+ const reopened=j.open().resumeLocal(x.accountId,{now:()=>f.now()});a.deepEqual(reopened.view().run,before);a.deepEqual(reopened.pendingUses(),[use]);
+ f.at(2000);const invalid=await reopened.command(localWire(reopened.view(),reward(2,{position:{x:5,y:5}})));a.equal(invalid.accepted,false);a.deepEqual(reopened.pendingUses(),[use]);
+ f.at(3000);const moved=await reopened.command(localWire(reopened.view(),move("R")));a(moved.accepted);a.equal(moved.view.run.revision,before.revision+1);
+ a.equal(calls,count);a.equal(f.l.accounts.wallet(x.token).inventory.demolition,1); // no remote debit
+ a.equal(reopened.view().pendingConsumption,1);reopened.dispose();
+});
+test("F cache refresh never restores unsettled consumables; next run and equipment ownership survive",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition","barricade","repulsion-core"]);const j=localJournal(t,f),local=j.j.bindLocal(f.l.accounts,x.token,{now:()=>f.now()});
+ let v=await local.start({seed:777,difficulty:"standard",loadout:{equipment:"repulsion-core",consumables:["demolition","barricade"]}});
+ v=(await local.command(localWire(v,reward(1,{position:asTile(v.run.state.walls[0])})))).view;
+ const first=local.pendingUses();a.equal(first.length,1);
+ j.j.cacheVerified(f.l.accounts,x.token);a.deepEqual(local.pendingUses(),first);a.equal(local.view().inventory.demolition,undefined);a.deepEqual(local.view().run,v.run);
+ const shop=j.j.bind(f.l.accounts,x.token);a.equal(shop.purchase({rewardId:"demolition",quantity:1,catalogVersion:1,total:200}).outcome,"confirmed");
+ j.j.cacheVerified(f.l.accounts,x.token);a.equal(local.view().inventory.demolition,1);a.equal(local.view().run.slots[1].remaining,0);
+ v=(await local.command(localWire(local.view(),{type:"abandon"}))).view;a.equal(v.run.active,false);a.equal(v.available.barricade,1);a.equal(v.inventory["repulsion-core"],1);
+ v=await local.start({seed:777,difficulty:"standard",loadout:{equipment:"repulsion-core",consumables:["demolition"]}});a.equal(v.run.runId,2);a.equal(v.run.slots[0].remaining,2);
+ v=(await local.command(localWire(v,reward(1,{position:asTile(v.run.state.walls[0])})))).view;a.equal(v.inventory.demolition,undefined);a.equal(v.pendingConsumption,2);
+ a.notEqual(local.pendingUses()[0].operationId,local.pendingUses()[1].operationId);local.dispose()
+});
+test("F local replay reproduces canonical RNG, state and timing after each reopen",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const j=localJournal(t,f);let local=j.j.bindLocal(f.l.accounts,x.token,{now:()=>f.now()});
+ const loadout=itemLoad("demolition"),input={seed:777,difficulty:"standard",loadout};
+ let v=await local.start(input),entries=[];
+ for(let i=0;i<path777.length;i++){
+  if(!v.run.active)break;
+  const at=Math.max((i+1)*1500,v.run.state.clockMs);f.at(at);
+  const action=move(path777[i]),next=await local.command(localWire(v,action));if(!next.accepted)break;
+  entries.push({at,action});v=next.view;local.dispose();local=j.j.resumeLocal(x.accountId,{now:()=>f.now()});
+  a.deepEqual(local.view().run,v.run);
+ }
+ a(entries.length>=15);
+ const direct=core.createHeadlessRun({seed:777,difficulty:"standard",inputMs:0,ascension:{runId:1,loadout,inventory:{demolition:1}}});
+ let state=direct.snapshot();for(const e of entries){if(e.at>state.clockMs)state=(await direct.dispatch({type:"wait",ms:e.at-state.clockMs})).state;const r=await direct.dispatch(e.action);a(r.accepted);state=r.state}
+ a.deepEqual(v.run.state,state);local.dispose()
+});
+test("F local account scope, stale command, corrupt checkpoint and legacy exclusion",async t=>{
+ const f=setup(t),x=link(f),y=link(f,2);equip(f,x,["demolition"]);equip(f,y,["snare"]);const j=localJournal(t,f);
+ const l=j.j.bindLocal(f.l.accounts,x.token,{now:()=>f.now()});
+ a.throws(()=>j.j.resumeLocal(y.accountId),e=>e.code==="LOCAL_NOT_VERIFIED");
+ const other=j.j.bindLocal(f.l.accounts,y.token,{now:()=>f.now()});a.equal(other.view().inventory.demolition,undefined);
+ const v=await l.start({seed:777,difficulty:"standard",loadout:itemLoad("demolition")}),stale=localWire(v,move("R"));
+ const next=await l.command(stale);a(next.accepted);await a.rejects(l.command(stale),e=>e.code==="LOCAL_STALE");
+ a.equal(other.view().run,null);a.equal(other.view().pendingConsumption,0);
+ const old=j.j.bindAscension(f.l.accounts,f.l.ascension,x.token);a.throws(()=>old.start(entry),e=>e.code==="LOCAL_EXECUTION_EXISTS");
+ const db=new DatabaseSync(j.filename);db.prepare("UPDATE local_ascension SET digest=? WHERE account=?").run("0".repeat(64),x.accountId);db.close();
+ a.throws(()=>l.view(),e=>e.code==="LOCAL_CHECKSUM");a.equal(other.view().inventory.snare,1);l.dispose();other.dispose()
+});
+
+test("F failed durable commit does not advance saved board, consume charge or duplicate the retry",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const j=localJournal(t,f),l=j.j.bindLocal(f.l.accounts,x.token,{now:()=>f.now()});
+ const v=await l.start({seed:777,difficulty:"standard",loadout:itemLoad("demolition")});
+ const req=localWire(v,reward(1,{position:asTile(v.run.state.walls[0])}));
+ // Test-only fault injection into this isolated local database, not production
+ // schema. Remove the trigger before reopen; real migration rejects drift.
+ const db=new DatabaseSync(j.filename);db.exec("CREATE TRIGGER fail_local BEFORE UPDATE ON local_ascension BEGIN SELECT RAISE(ABORT,'injected commit failure'); END;");
+ try{
+  await a.rejects(l.command(req),/injected commit failure/);
+  a.deepEqual(l.view().run,v.run);a.equal(l.view().inventory.demolition,1);a.deepEqual(l.pendingUses(),[]);
+ }finally{db.exec("DROP TRIGGER fail_local");db.close()}
+ const out=await l.command(req);a(out.accepted);a.equal(out.view.run.slots[1].remaining,0);a.equal(out.view.pendingConsumption,1);
+ await a.rejects(l.command(req),e=>e.code==="LOCAL_STALE");a.equal(l.pendingUses().length,1);l.dispose();
+});
+test("F v2 journal migration preserves purchase and legacy Ascension pending rows",async t=>{
+ const f=setup(t),x=link(f),y=link(f,2);equip(f,x,["demolition"]);equip(f,y,["snare"]);
+ const j=localJournal(t,f),old=j.j.bindAscension(f.l.accounts,f.l.ascension,x.token);
+ await old.start(entry);j.j.close();
+ const db=new DatabaseSync(j.filename);db.exec("DROP TABLE local_ascension; PRAGMA user_version=2;");
+ db.prepare("INSERT INTO pending_purchase VALUES(?,?,?,?,?,?)").run(y.accountId,"op-f-v2-purchase","snare",1,1,300);db.close();
+ const fresh=j.open();a.deepEqual(fresh.bindAscension(f.l.accounts,f.l.ascension,x.token).pending(),{kind:"start"});
+ a.throws(()=>fresh.bindLocal(f.l.accounts,x.token),e=>e.code==="LEGACY_RUN_PENDING");
+ a.deepEqual(fresh.bind(f.l.accounts,y.token).view().pending,{rewardId:"snare",quantity:1,catalogVersion:1,total:300});
+ const local=fresh.bindLocal(f.l.accounts,y.token,{now:()=>f.now()});
+ a.equal(local.view().inventory.snare,1);a.equal(local.view().pendingConsumption,0);
+ a((await local.start({seed:777,difficulty:"standard",loadout:itemLoad("snare")})).run.active);local.dispose()
+});
+test("F conflicting cache refresh is retained for review, not applied over the active run",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition","barricade"]);const j=localJournal(t,f),l=j.j.bindLocal(f.l.accounts,x.token,{now:()=>f.now()});
+ const v=await l.start({seed:777,difficulty:"standard",loadout:{equipment:null,consumables:["demolition","barricade"]}});
+ const spent=await l.command(localWire(v,reward(1,{position:asTile(v.run.state.walls[0])})));a(spent.accepted);
+ const conflicting={shopContext:token=>({...f.l.accounts.shopContext(token),available:{}})};
+ a.throws(()=>j.j.cacheVerified(conflicting,x.token),e=>e.code==="LOCAL_INVENTORY_CONFLICT");
+ a.deepEqual(l.view().run,spent.view.run);a.equal(l.pendingUses().length,1);a.equal(l.view().inventory.barricade,1);
+ f.at(1000);a((await l.command(localWire(l.view(),move("R")))).accepted);l.dispose()
+});

@@ -207,4 +207,4 @@ function attachAscension({ledger,authenticated,requireThat,integer,exact}){
  }
  return Object.freeze({start,startAllocated,command,state,recover,discover,prepareStart,prepareCommand});
 }
-module.exports=Object.freeze({attachAscension});
+module.exports=Object.freeze({attachAscension,serialEngine:serial});
