@@ -10,13 +10,14 @@ const APP=0x4f4d4d50;
 const DDL="CREATE TABLE pending_purchase(account TEXT PRIMARY KEY, op TEXT NOT NULL UNIQUE, reward_id TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 100), version INTEGER NOT NULL, total INTEGER NOT NULL CHECK(total>0)) STRICT;";
 const RUN_DDL="CREATE TABLE pending_ascension(account TEXT PRIMARY KEY, op TEXT NOT NULL UNIQUE, kind TEXT NOT NULL CHECK(kind IN (\'start\',\'command\')), request TEXT NOT NULL CHECK(length(request)<=4096 AND json_valid(request))) STRICT;";
 const LOCAL_DDL="CREATE TABLE local_ascension(account TEXT PRIMARY KEY, body TEXT NOT NULL CHECK(json_valid(body)), digest TEXT NOT NULL CHECK(length(digest)=64)) STRICT;";
+const map=(value,fn)=>value&&typeof value.then==="function"?value.then(fn):fn(value);
 const fail=code=>{throw new LedgerError(code)};
 const check=(ok,code)=>{if(!ok)fail(code)};
 function openPurchaseJournal(filename){
  check(typeof filename==="string"&&filename.length>0&&filename!==":memory:","PENDING_FILE");
  const db=new DatabaseSync(filename);
  let closed=false;
- function tx(fn){db.exec("BEGIN IMMEDIATE");try{const r=fn();db.exec("COMMIT");return r}catch(e){try{db.exec("ROLLBACK")}catch{}throw e}}
+ function tx(fn){db.exec("BEGIN IMMEDIATE");try{const r=fn();check(!r||typeof r.then!=="function","ASYNC_TRANSACTION");db.exec("COMMIT");return r}catch(e){try{db.exec("ROLLBACK")}catch{}throw e}}
  try{
   db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;");
   tx(()=>{
@@ -59,65 +60,111 @@ function openPurchaseJournal(filename){
   return writeLocal(account,old?.digest??null,{...data,inventory:c.available}).data;
  }
  function acceptVerified(c){return tx(()=>mergeVerified(c))}
- function cacheVerified(accounts,token){acceptVerified(accounts.shopContext(token))}
+ function cacheVerified(accounts,token,{accountId}={}){return verifiedContext(accounts,token,accountId,(c,async)=>{if(async)check(!read.get(c.accountId),"PENDING_PURCHASE");return acceptVerified(c)})}
  function resumeLocal(account,{now=Date.now}={}){
   localAccount(account);check(readLocal(account),"LOCAL_NOT_VERIFIED");
   return createLocalPlay({read:()=>readLocal(account),commit:(digest,data,base)=>saveLocal(account,digest,data,base),now});
  }
- function bindLocal(accounts,token,options){
-  const c=accounts.shopContext(token),account=localAccount(c.accountId);
-  acceptVerified(c);return resumeLocal(account,options);
+ function verifiedContext(accounts,token,expected,fn){
+  const snapshot=()=>JSON.stringify([read.get(expected)??null,localRead.get(expected)?.digest??null]);
+  const before=expected===undefined?null:snapshot(),value=accounts.shopContext(token),async=!!value&&typeof value.then==="function";
+  return map(value,c=>{const account=localAccount(c.accountId);if(expected!==undefined)check(account===expected,"RECOVERY_ACCOUNT");if(async)check(before!==null&&before===snapshot(),"PENDING_CONFLICT");return fn(c,async)})
+ }
+ function bindLocal(accounts,token,options={}){
+  return verifiedContext(accounts,token,options.accountId,(c,async)=>{const account=localAccount(c.accountId);if(!async||!read.get(account))acceptVerified(c);return resumeLocal(account,options)});
  }
  const project=r=>r?Object.freeze({rewardId:r.reward_id,quantity:r.quantity,catalogVersion:r.version,total:r.total}):null;
  const req=r=>({operationId:r.op,rewardId:r.reward_id,quantity:r.quantity,catalogVersion:r.version});
  const publicView=(c,r)=>({balance:c.balance,inventory:c.inventory,available:c.available,activeRun:c.activeRun,pending:project(r),catalogVersion:CATALOG_VERSION});
- function bind(accounts,token){
+ const activeAccounts=new Set();
+ function bind(accounts,token,options={}){
   check(accounts&&typeof token==="string","SESSION_UNAVAILABLE");
-  const ctx=()=>accounts.shopContext(token);
-  function view(){return tx(()=>{
-   const c=ctx(),pending=read.get(c.accountId),raw=publicView(c,pending);
-   const saved=localRead.get(c.accountId);
-   if(!saved)return raw;
-   // Until an uncertain purchase is recovered, retain the verified local
-   // inventory instead of granting availability from an ambiguous receipt.
-   const local=pending?decodeLocal(c.accountId,saved):mergeVerified(c);
-   return {...raw,...inventoryProjection(local)};
-  })}
+  // Async host must pin the existing account returned by verified admission.
+  // Recovery obtains a fresh ONB challenge proof, never a renderer token.
+  let account=options.accountId===undefined?null:localAccount(options.accountId);
+  const recoverProof=options.recoverProof;
+  check(recoverProof===undefined||account!==null&&typeof recoverProof==="function"&&typeof accounts.recoverLink==="function","RECOVERY_ACCOUNT");
+  let connected=true,busy=false;
+  const context=()=>{const value=accounts.shopContext(token),async=!!value&&typeof value.then==="function";return map(value,c=>{
+   const id=localAccount(c.accountId);check((!async||account!==null)&&(account===null||account===id),"RECOVERY_ACCOUNT");account=id;return c
+  })};
+  function recoverAuthority(error){
+   if(error?.code!=="AUTHORITY_DRIFT"||!recoverProof||!connected)throw error;
+   const challenge=accounts.issueChallenge();
+   return map(recoverProof(challenge),proof=>{check(connected,"SESSION_UNAVAILABLE");check(proof?.challenge===challenge.challenge&&proof?.browserProof===challenge.browserProof,"RECOVERY_ACCOUNT");return map(accounts.recoverLink(account,proof),session=>{
+    check(session?.accountId===account&&typeof session.token==="string","RECOVERY_ACCOUNT");
+    if(!connected)return map(accounts.logout(session.token),()=>fail("SESSION_UNAVAILABLE"));
+    token=session.token;return context()
+   })})
+  }
+  function ctx(){
+   check(connected,"SESSION_UNAVAILABLE");
+   let result;try{result=context()}catch(e){return recoverAuthority(e)}
+   return result&&typeof result.then==="function"?result.catch(recoverAuthority):result
+  }
+  // One in-flight operation per bound host; no awaited authority call in tx.
+  function exclusive(fn){
+   const key=account;check(!busy&&(key===null||!activeAccounts.has(key)),"SHOP_BUSY");busy=true;if(key!==null)activeAccounts.add(key);
+   const done=()=>{busy=false;if(key!==null)activeAccounts.delete(key)};
+   try{const r=fn();if(r&&typeof r.then==="function")return r.finally(done);done();return r}
+   catch(e){done();throw e}
+  }
+  const stamp=()=>account===null?null:JSON.stringify([read.get(account)??null,localRead.get(account)?.digest??null]);
+  function view(){
+   const before=stamp();
+   return map(ctx(),c=>tx(()=>{
+    check(connected,"SESSION_UNAVAILABLE");
+    // If another host changed the pending/cache during async observation,
+    // discard the stale projection rather than overwrite local ownership.
+    if(before!==null)check(before===stamp(),"PENDING_CONFLICT");
+    const pending=read.get(c.accountId),raw=publicView(c,pending),saved=localRead.get(c.accountId);
+    if(!saved)return raw;
+    const local=pending?decodeLocal(c.accountId,saved):mergeVerified(c);
+    return {...raw,...inventoryProjection(local)};
+   }))
+  }
   function settle(retry){
-   return tx(()=>{
-    const c=ctx(),r=read.get(c.accountId);if(!r)return {outcome:"none"};
+   return map(ctx(),c=>{
+    const r=read.get(c.accountId);if(!r)return {outcome:"none"};
     function finish(receipt){
      check(receipt&&receipt.kind==="purchase"&&receipt.operationId===r.op&&receipt.rewardId===r.reward_id&&receipt.quantity===r.quantity&&receipt.delta===-r.total,"PENDING_RECEIPT_CONFLICT");
-     check(remove.run(c.accountId,r.op).changes===1,"PENDING_CONFLICT");return {outcome:"confirmed"};
+     return tx(()=>{check(remove.run(c.accountId,r.op).changes===1,"PENDING_CONFLICT");return {outcome:"confirmed"}})
     }
-    const found=accounts.recover(token,r.op);
-    if(found!==null)return finish(found);
-    if(!retry)return {outcome:"unconfirmed"};
-    let receipt;
-    try{receipt=accounts.purchase(token,req(r))}
-    catch(e){
-     // Only known authoritative rejection releases the pending request. SQL,
-     // transport, auth, conflicting ID and unknown errors remain unresolved.
+    function rejected(e){
+     // Only known authoritative rejection releases the exact request.
      if(e instanceof LedgerError&&["INSUFFICIENT_CREDITS","ALREADY_OWNED","INVENTORY_LIMIT","CATALOG_VERSION","EQUIPMENT_QUANTITY","UNKNOWN_REWARD","BAD_PURCHASE"].includes(e.code)){
-      check(remove.run(c.accountId,r.op).changes===1,"PENDING_CONFLICT");return {outcome:"rejected",reason:e.code};
+      return tx(()=>{check(remove.run(c.accountId,r.op).changes===1,"PENDING_CONFLICT");return {outcome:"rejected",reason:e.code}})
      }
-     throw e;
+     throw e
     }
-    return finish(receipt);
-   });
+    return map(accounts.recover(token,r.op),found=>{
+     if(found!==null)return finish(found);
+     if(!retry)return {outcome:"unconfirmed"};
+     check(connected,"SESSION_UNAVAILABLE");
+     // Recheck that an exact pending operation still exists before dispatch.
+     check(read.get(c.accountId)?.op===r.op,"PENDING_CONFLICT");
+     let receipt;try{receipt=accounts.purchase(token,req(r))}catch(e){return rejected(e)}
+     return receipt&&typeof receipt.then==="function"?receipt.then(finish,rejected):finish(receipt)
+    })
+   })
   }
   function purchase(input){
    check(input&&Object.keys(input).length===4&&["rewardId","quantity","catalogVersion","total"].every(k=>Object.hasOwn(input,k)),"BAD_CONFIRMATION");
    const {rewardId,quantity,catalogVersion,total}=input,item=typeof rewardId==="string"&&Object.hasOwn(catalog,rewardId)?catalog[rewardId]:null;
    check(item&&Number.isSafeInteger(quantity)&&quantity>=1&&quantity<=LIMITS.purchase&&(item.kind!=="equipment"||quantity===1)&&catalogVersion===CATALOG_VERSION&&total===item.price*quantity,"BAD_CONFIRMATION");
-   tx(()=>{const c=ctx();check(!read.get(c.accountId),"PENDING_PURCHASE");check(!runRead.get(c.accountId),"PENDING_ASCENSION");
-    check(c.balance>=total,"INSUFFICIENT_CREDITS");check(item.kind!=="equipment"||!c.inventory[rewardId],"ALREADY_OWNED");
-    insert.run(c.accountId,"op-shop-"+randomUUID(),rewardId,quantity,catalogVersion,total);
-   });
-   // Pending transaction committed before any debit; retry retains exact ID.
-   return settle(true);
+   return map(ctx(),c=>{
+    tx(()=>{check(connected,"SESSION_UNAVAILABLE");check(!read.get(c.accountId),"PENDING_PURCHASE");check(!runRead.get(c.accountId),"PENDING_ASCENSION");
+     check(c.balance>=total,"INSUFFICIENT_CREDITS");check(item.kind!=="equipment"||!c.inventory[rewardId],"ALREADY_OWNED");
+     insert.run(c.accountId,"op-shop-"+randomUUID(),rewardId,quantity,catalogVersion,total);
+    });
+    // Pending transaction committed before any debit; retry retains exact ID.
+    return settle(true)
+   })
   }
-  return Object.freeze({access:()=>"connected",view,purchase,checkPurchase:()=>settle(false),retryPurchase:()=>settle(true),setConnected(value){check(typeof value==="boolean","SESSION_UNAVAILABLE");if(!value)return {outcome:"pending"};const result=settle(true);view();return result}});
+  return Object.freeze({access:()=>connected?"connected":"disconnected",view:()=>exclusive(view),purchase:input=>exclusive(()=>purchase(input)),checkPurchase:()=>exclusive(()=>settle(false)),retryPurchase:()=>exclusive(()=>settle(true)),setConnected(value){
+   check(typeof value==="boolean","SESSION_UNAVAILABLE");connected=value;if(!value)return {outcome:"pending"};
+   return exclusive(()=>map(settle(true),result=>map(view(),()=>result)))
+  }});
  }
  // Trusted synthetic coordinator shares the purchase journal and account
  // association. The UI never receives operation IDs, tokens or account IDs.

@@ -10,7 +10,8 @@ function fixtureWalletAccess(accounts, token) {
     history: page => accounts.history(token, page),
     recoverPurchase: operationId => {
       const row = accounts.recover(token, operationId);
-      return row && row.kind === "purchase" && row.operationId === operationId ? row : null;
+      const project = value => value && value.kind === "purchase" && value.operationId === operationId ? value : null;
+      return row && typeof row.then === "function" ? row.then(project) : project(row);
     }
   });
 }

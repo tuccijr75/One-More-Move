@@ -140,7 +140,13 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
   if(fixtureEntitlements)need(!one("SELECT 1 FROM reward_final_event WHERE event_id=?",c.eventId),"EVENT_CONFLICT");
   return c
  }
- function completeLink(input){
+ function completeLink(input){return link(input,null)}
+ // Host-only recovery of a known admitted account; no new identity on a mismatched proof.
+ function recoverLink(account,input){
+  need(joint&&typeof account==="string"&&/^test-[a-z0-9-]{1,48}$/.test(account),"RECOVERY_ACCOUNT");
+  return link(input,account)
+ }
+ function link(input,expectedAccount){
   need(exact(input,["challenge","browserProof","envelope"])&&valid(input.challenge,CHALLENGE)&&valid(input.browserProof,HASH),"LINK_REQUEST");
   if(joint){
    requireOutside();
@@ -148,11 +154,12 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
    const saved=one("SELECT * FROM reward_challenge WHERE hash=?",hash(input.challenge)),now=clock();
    need(saved&&saved.consumed===null&&saved.expires>now&&saved.proof_hash===hash(input.browserProof),"CHALLENGE_UNAVAILABLE");
    const proof=issuer.verifier.verifyLink(input.envelope,{challenge:input.challenge,browserProofHash:saved.proof_hash,expiresAt:saved.expires},now);
-   return observe(proof.subject,authority=>commitLink(input,authority))
+   if(expectedAccount!==null)need(one("SELECT id FROM reward_account WHERE subject=? AND admitted_at IS NOT NULL",proof.subject)?.id===expectedAccount,"RECOVERY_ACCOUNT");
+   return observe(proof.subject,authority=>commitLink(input,authority,expectedAccount))
   }
   return commitLink(input,null)
  }
- function commitLink(input,authority){
+ function commitLink(input,authority,expectedAccount=null){
   return tx(true,()=>{
    const now=time(),ch=hash(input.challenge);
    const saved=one("SELECT * FROM reward_challenge WHERE hash=?",ch);
@@ -165,6 +172,7 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
     need(c.eventId!==verified.eventId&&!one("SELECT 1 FROM reward_lifecycle_event WHERE event_id=?",verified.eventId),"EVENT_CONFLICT")
    }
    let a=one("SELECT * FROM reward_account WHERE subject=?",verified.subject);
+   if(expectedAccount!==null)need(a?.id===expectedAccount&&a.admitted_at!==null,"RECOVERY_ACCOUNT");
    if(!a){
     const id="test-"+rand(16);
     need(!one("SELECT 1 FROM reward_journal WHERE account=? UNION ALL SELECT 1 FROM reward_run_event WHERE account=? LIMIT 1",id,id),"ACCOUNT_COLLISION");
@@ -311,6 +319,6 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
   if(!issuer.signer)return receipt;
   return issuer.signer.acknowledge(receipt,JSON.parse(envelope.body),clock())
  }
- return {api:Object.freeze({issueChallenge,completeLink,wallet,purchase,recover,history,availableInventory,shopContext,rotate,logout,...(joint?{}:{revokeAll})}),holdFixture,time,authenticated,lifecycleFixture};
+ return {api:Object.freeze({issueChallenge,completeLink,wallet,purchase,recover,history,availableInventory,shopContext,rotate,logout,...(joint?{recoverLink}:{revokeAll})}),holdFixture,time,authenticated,lifecycleFixture};
 }
 module.exports=Object.freeze({ACCOUNT_DDL,JOINT_DDL,issuerContract,jointIssuerContract,attachAccounts});

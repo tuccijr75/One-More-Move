@@ -92,4 +92,47 @@ test("latest RWD async receiver interoperates with exact qualified ONB currentne
    const q=ledger.accounts.issueChallenge(),e=signed("link",{challenge:q.challenge,browserProofHash:q.browserProofHash,subject:first.subject,generation:1,parentExpiresAt:Date.now()+DAY},{eventId:b.eventId});
    a.throws(()=>v.verifyLink(e,{challenge:q.challenge,browserProofHash:q.browserProofHash,expiresAt:q.expiresAt},Date.now()),e=>e.code==="EVENT_NAMESPACE")
  });
+ await t.test("actual ONB currentness drives same-account shop recovery, durable purchase and offline local ownership",async st=>{
+   const {openPurchaseJournal}=require("../rewards/ui/shop-access.js"),{fixtureWalletAccess}=require("../rewards/ui/access.js");
+   const journalFile=path.join(dir,"shop.db"),journal=openPurchaseJournal(journalFile);st.after(()=>journal.close());
+   uid="2330000000000001012";let owner=await login(),x=await ledger.accounts.completeLink(proof(owner));
+   // Explicit disposable fixture funding only; joint runtime exposes no grant API.
+   raw(db=>db.prepare("INSERT INTO reward_journal(op,account,request,kind,award_ref,reward_id,quantity,delta,balance_after,inventory_after) VALUES(?,?,?,'grant',?,NULL,0,1000,1000,NULL)").run("op-async-shop-seed",x.accountId,"fixture seed","fixture-async-shop-seed"));
+   const quote={rewardId:"shockwave",quantity:1,catalogVersion:1,total:350};
+   const local=await journal.bindLocal(ledger.accounts,x.token,{accountId:x.accountId});
+   a.deepEqual(local.view().inventory,{});let recoveryCalls=0,lastSession=null,lost=true;
+   const journalLock=()=>{const db=new DatabaseSync(journalFile);try{db.exec("PRAGMA busy_timeout=0;BEGIN IMMEDIATE;ROLLBACK")}finally{db.close()}};
+   const accounts={...ledger.accounts,
+    async shopContext(token){journalLock();const c=await ledger.accounts.shopContext(token);journalLock();return c},
+    async recover(token,op){journalLock();return ledger.accounts.recover(token,op)},
+    async purchase(token,input){journalLock();const r=await ledger.accounts.purchase(token,input);if(lost){lost=false;throw Error("LOST_RESPONSE")}return r},
+    async recoverLink(account,p){lastSession=await ledger.accounts.recoverLink(account,p);return lastSession}
+   };
+   function freshProof(ch,u=owner){return {challenge:ch.challenge,browserProof:ch.browserProof,envelope:signed("link",{challenge:ch.challenge,browserProofHash:ch.browserProofHash,subject:u.subject,generation:u.anchor.auth_generation,parentExpiresAt:u.session.expiresAt})}}
+   const shop=journal.bind(accounts,x.token,{accountId:x.accountId,recoverProof:async ch=>{recoveryCalls++;journalLock();return freshProof(ch)}});
+   a.equal((await shop.view()).balance,1000);
+   await new Promise(r=>setTimeout(r,25));owner=await login();
+   await a.rejects(()=>shop.purchase(quote),/LOST_RESPONSE/);
+   a.equal(recoveryCalls,1);a.equal(lastSession.accountId,x.accountId);
+   a.equal((await shop.view()).balance,650);a.deepEqual((await shop.view()).pending,quote);a.deepEqual(local.view().inventory,{});
+   const receipt=await shop.setConnected(true);a.equal(receipt.outcome,"confirmed");
+   a.equal((await shop.view()).pending,null);a.deepEqual(local.view().inventory,{shockwave:1});
+   a.equal((await shop.setConnected(true)).outcome,"none");
+   a.equal(raw(db=>db.prepare("SELECT count(*) n FROM reward_journal WHERE account=? AND kind='purchase'").get(x.accountId).n),1);
+   const op=raw(db=>db.prepare("SELECT op FROM reward_journal WHERE account=? AND kind='purchase'").get(x.accountId).op);
+   const wallet=fixtureWalletAccess(ledger.accounts,lastSession.token);a.equal((await wallet.recoverPurchase(op)).operationId,op);
+   a.equal((await wallet.wallet()).balance,650);
+   paid=false;await deny(()=>shop.view(),"PAID_ACCESS_UNAVAILABLE");a.equal(recoveryCalls,1);a.deepEqual(local.view().inventory,{shockwave:1});paid=true;
+   shop.setConnected(false);await deny(()=>shop.view(),"SESSION_UNAVAILABLE");a.deepEqual(local.view().inventory,{shockwave:1});
+   await shop.setConnected(true);
+   uid="2330000000000001013";const stranger=await login(),q=ledger.accounts.issueChallenge();
+   const before=raw(db=>db.prepare("SELECT count(*) n FROM reward_account").get().n);
+   await deny(()=>ledger.accounts.recoverLink(x.accountId,freshProof(q,stranger)),"RECOVERY_ACCOUNT");
+   a.equal(raw(db=>db.prepare("SELECT count(*) n FROM reward_account").get().n),before);
+   a.equal(raw(db=>db.prepare("SELECT consumed FROM reward_challenge WHERE hash=?").get(hash(q.challenge)).consumed),null);
+   // Explicit logout must not trigger silent recovery; no call to provider proof.
+   await ledger.accounts.logout(lastSession.token);await deny(()=>shop.view(),"SESSION_UNAVAILABLE");a.equal(recoveryCalls,1);
+   uid="2330000000000001011";
+ });
+
 });

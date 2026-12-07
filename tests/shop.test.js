@@ -101,3 +101,30 @@ test("pending view blocks all new purchases and loads actual state after receipt
  shop.quote("shockwave");await shop.confirm();a.equal(shop.getState().balance,null);await shop.setAccess(f.bind(x));a.deepEqual(shop.getState().pending,q());a.equal(shop.quote("demolition"),false);a.equal(shop.select(null,["shockwave"]),false);
  await shop.checkPurchase();a.equal(shop.getState().pending,null);a.equal(shop.getState().balance,650);
 });
+
+test("awaited shop authority cannot hold the journal writer lock; single account dispatch is fenced",async t=>{
+ const f=setup(t),x=f.link(1);f.grant(x,1000);
+ let release,entered;
+ const ready=new Promise(r=>entered=r),wait=new Promise(r=>release=r);
+ const probe=()=>{const d=new DatabaseSync(f.pending);try{d.exec("PRAGMA busy_timeout=0;BEGIN IMMEDIATE;ROLLBACK")}finally{d.close()}};
+ let pause=false;
+ const accounts={...f.l.accounts,async shopContext(token){probe();const v=f.l.accounts.shopContext(token);if(pause){pause=false;entered();await wait}probe();return v},async recover(token,id){probe();return f.l.accounts.recover(token,id)},async purchase(token,input){probe();return f.l.accounts.purchase(token,input)}};
+ const opts={accountId:x.accountId},b=f.j.bind(accounts,x.token,opts),other=f.j.bind(accounts,x.token,opts);
+ await b.view();pause=true;const pending=b.purchase(q());await ready;
+ a.throws(()=>other.purchase(q("demolition")),{code:"SHOP_BUSY"});
+ a.throws(()=>b.retryPurchase(),{code:"SHOP_BUSY"});release();
+ a.equal((await pending).outcome,"confirmed");a.equal((await b.view()).balance,650);
+ a.equal(f.l.accounts.wallet(x.token).inventory.shockwave,1);
+ a.equal(f.l.accounts.recoverLink,undefined);
+ await a.rejects(()=>f.j.bind(accounts,x.token).view(),{code:"RECOVERY_ACCOUNT"})
+});
+test("async purchase rejection and malformed receipt preserve exact pending semantics",async t=>{
+ const f=setup(t),x=f.link(1);f.grant(x,500);const opts={accountId:x.accountId};
+ const accounts={...f.l.accounts,async shopContext(token){return f.l.accounts.shopContext(token)},async recover(token,id){return f.l.accounts.recover(token,id)},async purchase(){throw Error("lost before debit")}};
+ const b=f.j.bind(accounts,x.token,opts);await a.rejects(()=>b.purchase(q()),/lost before debit/);
+ a.deepEqual((await b.view()).pending,q());
+ f.l.accounts.purchase(x.token,{operationId:"op-async-other",rewardId:"demolition",quantity:2,catalogVersion:1});
+ const retry=f.j.bind({...accounts,async purchase(token,input){return f.l.accounts.purchase(token,input)}},x.token,opts);
+ a.deepEqual(await retry.retryPurchase(),{outcome:"rejected",reason:"INSUFFICIENT_CREDITS"});
+ a.equal((await retry.view()).pending,null);
+});
