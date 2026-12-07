@@ -5,7 +5,7 @@ const {DatabaseSync}=require("node:sqlite");
 const {randomUUID}=require("node:crypto");
 const {CATALOG_VERSION,catalog}=require("../../app/rewards.js");
 const {LedgerError,LIMITS}=require("../ledger.js");
-const {createLocalPlay,encodeLocal,decodeLocal,inventoryProjection}=require("../local-play.js");
+const {createLocalPlay,encodeLocal,decodeLocal,inventoryProjection,requireInventory,mergeInventoryCommit}=require("../local-play.js");
 const APP=0x4f4d4d50;
 const DDL="CREATE TABLE pending_purchase(account TEXT PRIMARY KEY, op TEXT NOT NULL UNIQUE, reward_id TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 100), version INTEGER NOT NULL, total INTEGER NOT NULL CHECK(total>0)) STRICT;";
 const RUN_DDL="CREATE TABLE pending_ascension(account TEXT PRIMARY KEY, op TEXT NOT NULL UNIQUE, kind TEXT NOT NULL CHECK(kind IN (\'start\',\'command\')), request TEXT NOT NULL CHECK(length(request)<=4096 AND json_valid(request))) STRICT;";
@@ -43,23 +43,10 @@ function openPurchaseJournal(filename){
   else check(localUpdate.run(next.body,next.digest,account,expected).changes===1,"LOCAL_STALE");
   return {digest:next.digest,data};
  }
- function requireInventory(data,inventory){
-  const required={};
-  for(const u of data.uses)required[u.rewardId]=(required[u.rewardId]??0)+1;
-  if(data.run?.active)for(const slot of data.run.state.ascension.run.slots)if(slot&&(catalog[slot.id].kind==="equipment"||slot.remaining>0))required[slot.id]=(required[slot.id]??0)+1;
-  for(const [id,n] of Object.entries(required))check(Number.isSafeInteger(inventory?.[id])&&inventory[id]>=n,"LOCAL_INVENTORY_CONFLICT");
- }
  function saveLocal(account,expected,data,base){
   return tx(()=>{
-   const latest=readLocal(account);check(latest,"LOCAL_STALE");
-   if(latest.digest===expected)return writeLocal(account,expected,data);
-   // A verified purchase/cache refresh can happen during an async local
-   // engine step. Merge only if the entire prior gameplay and use history
-   // is unchanged. Any competing gameplay writer remains fenced.
-   const eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-   check(base&&latest.data.version===base.version&&latest.data.sequence===base.sequence&&eq(latest.data.run,base.run)&&eq(latest.data.uses,base.uses),"LOCAL_STALE");
-   requireInventory(data,latest.data.inventory);
-   return writeLocal(account,latest.digest,{...data,inventory:latest.data.inventory});
+   const latest=readLocal(account),merged=mergeInventoryCommit(latest,expected,data,base);
+   return writeLocal(account,latest.digest,merged);
   })
  }
  function mergeVerified(c){

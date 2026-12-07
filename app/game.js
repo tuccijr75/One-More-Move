@@ -494,7 +494,7 @@ const OMMCore = (() => {
     const runtime = { now: 0, pending: null, busy: false, enemyPolicy };
     if (ascension !== null) {
       if (typeof ascension !== "object" || !Number.isSafeInteger(ascension.runId) || ascension.runId < 1 || isCustomTuning(tuning)) throw new Error("Invalid Ascension configuration");
-      runtime.rewards = require("./rewards.js");
+      runtime.rewards = typeof module !== "undefined" && module.exports ? require("./rewards.js") : OMMRewards;
       const planned = runtime.rewards.createRun({mode:"ASCENSION",runId:ascension.runId,loadout:ascension.loadout,inventory:ascension.inventory});
       if (!planned.ok) throw new Error("Invalid Ascension loadout: " + planned.reason);
       runtime.ascension = planned.run;

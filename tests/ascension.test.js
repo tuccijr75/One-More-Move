@@ -575,3 +575,16 @@ test("G revoked purchase credential does not block already verified local play",
  const out=await local.command(localWire(v,reward(1,{position:asTile(v.run.state.walls[0])})));
  a(out.accepted);a.equal(out.view.pendingConsumption,1);a.equal(out.view.inventory.demolition,undefined);local.dispose()
 });
+
+test("G exact previous loader fingerprint checkpoint remains readable and replays into current engine",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const j=localJournal(t,f),l=j.j.bindLocal(f.l.accounts,x.token,{now:()=>f.now()});
+ let v=await l.start({seed:777,difficulty:"standard",loadout:itemLoad("demolition")});
+ v=(await l.command(localWire(v,reward(1,{position:asTile(v.run.state.walls[0])})))).view;
+ l.dispose();j.j.close();
+ const db=new DatabaseSync(j.filename),row=db.prepare("SELECT body FROM local_ascension WHERE account=?").get(x.accountId),data=JSON.parse(row.body);
+ data.run.engine="6e6c719ca5922437c585a688e8842431db8f47b42f89cc988d6101ca20f38588";const body=JSON.stringify(data);
+ db.prepare("UPDATE local_ascension SET body=?,digest=? WHERE account=?").run(body,hash(x.accountId+"\n"+body),x.accountId);db.close();
+ const restored=j.open().resumeLocal(x.accountId,{now:()=>f.now()});a.deepEqual(restored.view().run,v.run);f.at(2000);
+ const next=await restored.command(localWire(restored.view(),move("R")));a(next.accepted);a.equal(next.view.pendingConsumption,1);
+ const read=new DatabaseSync(j.filename);a.equal(JSON.parse(read.prepare("SELECT body FROM local_ascension WHERE account=?").get(x.accountId).body).run.engine,"ba3e069cb304a8d8dc47c5814af2fb283b687a6a8ee9c96c196aebed5da2687e");read.close();restored.dispose()
+});
