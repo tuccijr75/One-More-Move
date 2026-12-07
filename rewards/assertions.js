@@ -29,6 +29,23 @@ function awardReference(scope,slot,subject){
  need(match(scope,ID)&&int(slot,1,5200)&&match(subject,SUBJECT),"AWARD_REFERENCE");
  return "fixture-award-"+digest(JSON.stringify(["weekly-award-v1",scope,slot,subject]));
 }
+// Shared canonical recipient validation for authenticated admission and
+// immutable historical readback. No signature or currentness claim here.
+function validateFinalRows(scope,a){
+  const subjects=new Set(),refs=new Set();let rank=0;
+  for(let i=0;i<a.rows.length;i++){
+   const r=a.rows[i];
+   need(r&&int(r.rank,1,i+1)&&(r.rank===rank||r.rank===i+1),"RANK_SEQUENCE");rank=r.rank;
+   if(r.kind==="eligible"){
+    need(exact(r,["kind","rank","subject","awardRef"])&&match(r.subject,SUBJECT)&&r.awardRef===awardReference(scope,a.slot,r.subject)&&!subjects.has(r.subject)&&!refs.has(r.awardRef),"RECIPIENT");
+    subjects.add(r.subject);refs.add(r.awardRef);
+   }else{
+    need(exact(r,["kind","rank","holdRef","reason"])&&r.kind==="held"&&match(r.holdRef,/^fixture-hold-[a-f0-9]{64}$/)&&["DETACHED","ERASED","UNRESOLVED"].includes(r.reason)&&!refs.has(r.holdRef),"HELD_RECIPIENT");
+    refs.add(r.holdRef);
+   }
+  }
+ return subjects.size;
+}
 function createFixtureVerifier(config,{joint=false,lifecycleWire=false,finalAdmission=false}={}){
  need(exact(config,["issuer","audience","scope","keyId","publicKey"]),"CONFIG");
  const {issuer,audience,scope,keyId,publicKey}=config;
@@ -66,20 +83,9 @@ function createFixtureVerifier(config,{joint=false,lifecycleWire=false,finalAdmi
   const a=authenticate(envelope,PURPOSE_FINAL,now,["slot","revision","sequence","sourceDigest","publicationEvent","rowCount","rows"]);
   need(int(a.slot,1,5200)&&int(a.revision,1,Number.MAX_SAFE_INTEGER)&&int(a.sequence,0,Number.MAX_SAFE_INTEGER)&&match(a.sourceDigest,HASH)&&a.publicationEvent==="result:"+a.slot+":"+a.revision&&int(a.rowCount,0,MAX_ROWS)&&Array.isArray(a.rows)&&a.rows.length===a.rowCount,"FINAL_SHAPE");
   for(const k of ["slot","revision","sequence","sourceDigest","publicationEvent","rowCount"])need(a[k]===expected[k],"SOURCE_DRIFT");
-  const subjects=new Set(),refs=new Set();let rank=0;
-  for(let i=0;i<a.rows.length;i++){
-   const r=a.rows[i];
-   need(r&&int(r.rank,1,i+1)&&(r.rank===rank||r.rank===i+1),"RANK_SEQUENCE");rank=r.rank;
-   if(r.kind==="eligible"){
-    need(exact(r,["kind","rank","subject","awardRef"])&&match(r.subject,SUBJECT)&&r.awardRef===awardReference(scope,a.slot,r.subject)&&!subjects.has(r.subject)&&!refs.has(r.awardRef),"RECIPIENT");
-    subjects.add(r.subject);refs.add(r.awardRef);
-   }else{
-    need(exact(r,["kind","rank","holdRef","reason"])&&r.kind==="held"&&match(r.holdRef,/^fixture-hold-[a-f0-9]{64}$/)&&["DETACHED","ERASED","UNRESOLVED"].includes(r.reason)&&!refs.has(r.holdRef),"HELD_RECIPIENT");
-    refs.add(r.holdRef);
-   }
-  }
+  const eligible=validateFinalRows(scope,a);
   const manifestDigest=finalManifestDigest(scope,a);
-  return deepFreeze({kind:"final",scope,eventId:a.eventId,slot:a.slot,revision:a.revision,sequence:a.sequence,sourceDigest:a.sourceDigest,publicationEvent:a.publicationEvent,rowCount:a.rowCount,eligible:subjects.size,held:a.rowCount-subjects.size,rows:a.rows,manifestDigest,assertionDigest:digest(envelope.body)});
+  return deepFreeze({kind:"final",scope,eventId:a.eventId,slot:a.slot,revision:a.revision,sequence:a.sequence,sourceDigest:a.sourceDigest,publicationEvent:a.publicationEvent,rowCount:a.rowCount,eligible,held:a.rowCount-eligible,rows:a.rows,manifestDigest,assertionDigest:digest(envelope.body)});
  }
  function verifyLifecycle(envelope,now){
   need(joint,"ASSERTION_SCOPE");
@@ -164,4 +170,4 @@ function createFixtureLifecycleSigner(config,onb,competition){
  }
  return Object.freeze({seal:Object.freeze(seal),acknowledge,staged})
 }
-module.exports=Object.freeze({createFixtureVerifier,createFixtureAdmission,createJointFixtureVerifier,createFixtureLifecycleSigner,stableFixtureSubject,awardReference,finalManifestDigest,AssertionError});
+module.exports=Object.freeze({createFixtureVerifier,createFixtureAdmission,createJointFixtureVerifier,createFixtureLifecycleSigner,stableFixtureSubject,awardReference,finalManifestDigest,validateFinalRows,AssertionError});

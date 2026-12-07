@@ -187,3 +187,53 @@ test("joint concurrent source observations cannot overwrite newer admitted revis
  f.finalHook(null);f.setSource(next);const other=f.open();await other.entitlements.admitFinalFixture(next.envelope);hold.resolve();
  await reject(()=>pending,"STALE_REVISION");a.equal(f.count("reward_final_manifest"),1);a.equal(f.l.entitlements.latestFinalFixture(1).revision,2)
 });
+
+test("historical receipt recovers an expired acknowledgement after correction and reopen without authority callbacks",async t=>{
+ const f=setup(t),m=f.manifest(),next=f.manifest(2,[]);
+ f.setSource(m);const first=f.checkAck(m,await f.l.entitlements.admitFinalFixture(m.envelope));
+ f.at(NOW+1);f.setSource(next);await f.l.entitlements.admitFinalFixture(next.envelope);
+ f.close(f.l);f.at(NOW+600001);
+ let calls=0;const l=f.open({observeFinal:()=>{calls++;throw Error("SOURCE_OFFLINE")},observeAccount:()=>{throw Error("NO_ACCOUNT_ACCESS")}});
+ const before=f.raw(db=>db.prepare("SELECT * FROM reward_final_manifest ORDER BY revision").all());
+ const events=f.count("reward_final_event"),ack=f.checkAck(m,l.entitlements.acknowledgeHistoricalFinalFixture(1,1,m.manifestDigest));
+ a.equal(ack.committedAt,first.committedAt);a.notEqual(ack.eventId,first.eventId);a.equal(ack.issuedAt,f.now());
+ a.equal(calls,0);a.equal(f.count("reward_final_event"),events);a.deepEqual(f.raw(db=>db.prepare("SELECT * FROM reward_final_manifest ORDER BY revision").all()),before);
+ a.equal(l.entitlements.latestFinalFixture(1).revision,2);
+ await a.rejects(()=>l.entitlements.acknowledgeFinalFixture(1,1,m.manifestDigest),/SOURCE_OFFLINE/);
+ a.equal(f.count("reward_account"),0);a.equal(f.count("reward_journal"),0);a.equal(f.count("reward_session"),0);a.equal(l.settlement,undefined)
+});
+test("historical receipt works for locally latest committed row without claiming currentness; exact input only",async t=>{
+ const f=setup(t),m=f.manifest(1,[]);f.setSource(m);await f.l.entitlements.admitFinalFixture(m.envelope);
+ const l=f.open({observeFinal:()=>{throw Error("NO_CURRENTNESS")}});
+ f.checkAck(m,l.entitlements.acknowledgeHistoricalFinalFixture(1,1,m.manifestDigest));
+ for(const args of [[0,1,m.manifestDigest],[1,0,m.manifestDigest],[1,1,"bad"],[1,1,{}]])a.throws(()=>l.entitlements.acknowledgeHistoricalFinalFixture(...args),{code:"BAD_REVISION"});
+ for(const args of [[1,2,m.manifestDigest],[2,1,m.manifestDigest],[1,1,"f".repeat(64)]])a.throws(()=>l.entitlements.acknowledgeHistoricalFinalFixture(...args),{code:"HISTORICAL_MANIFEST_UNAVAILABLE"});
+ a.equal(f.count("reward_final_manifest"),1);a.equal(f.count("reward_final_event"),1)
+});
+test("historical receipt rejects corrupt stored rows even when caller supplies recomputed digest",async t=>{
+ const f=setup(t),m=f.manifest();f.setSource(m);await f.l.entitlements.admitFinalFixture(m.envelope);
+ const rows=[{...m.data.rows[0],rank:2}],digest=hash(JSON.stringify([1,SCOPE,1,1,1,m.data.sourceDigest,m.data.publicationEvent,1,rows]));
+ f.raw(db=>{const trigger=db.prepare("SELECT sql FROM sqlite_schema WHERE name='reward_final_no_update'").get().sql;
+ db.exec("DROP TRIGGER reward_final_no_update");db.prepare("UPDATE reward_final_manifest SET rows_json=?,digest=?").run(JSON.stringify(rows),digest);db.exec(trigger)});
+ a.throws(()=>f.l.entitlements.acknowledgeHistoricalFinalFixture(1,1,digest),{code:"STORED_MANIFEST_CONFLICT"});
+ a.equal(f.count("reward_journal"),0)
+});
+test("historical receipt rejects orphan admission and corrupted commit time; no signing on clock rollback",async t=>{
+ const f=setup(t),m=f.manifest();f.setSource(m);await f.l.entitlements.admitFinalFixture(m.envelope);
+ f.at(NOW-1);a.throws(()=>f.l.entitlements.acknowledgeHistoricalFinalFixture(1,1,m.manifestDigest),{code:"AUTH_CLOCK_ROLLBACK"});f.at(NOW+1);
+ f.raw(db=>{const trigger=db.prepare("SELECT sql FROM sqlite_schema WHERE name='reward_final_no_update'").get().sql;
+ db.exec("DROP TRIGGER reward_final_no_update");db.prepare("UPDATE reward_final_manifest SET created=?").run(NOW+1);db.exec(trigger)});
+ a.throws(()=>f.l.entitlements.acknowledgeHistoricalFinalFixture(1,1,m.manifestDigest),{code:"STORED_MANIFEST_CONFLICT"});
+ f.raw(db=>{const trigger=db.prepare("SELECT sql FROM sqlite_schema WHERE name='reward_final_event_no_delete'").get().sql;
+ db.exec("DROP TRIGGER reward_final_event_no_delete");db.exec("DELETE FROM reward_final_event");db.exec(trigger)});
+ a.throws(()=>f.l.entitlements.acknowledgeHistoricalFinalFixture(1,1,m.manifestDigest),{code:"STORED_MANIFEST_CONFLICT"})
+});
+test("historical recovery cannot interfere with concurrent correction or create another economic record",async t=>{
+ const f=setup(t),m=f.manifest(),next=f.manifest(2,[]),hold=deferred();f.setSource(m);await f.l.entitlements.admitFinalFixture(m.envelope);
+ f.at(NOW+1);f.setSource(next);f.finalHook(()=>hold.promise);const pending=f.l.entitlements.admitFinalFixture(next.envelope);
+ const other=f.open();const old=f.checkAck(m,other.entitlements.acknowledgeHistoricalFinalFixture(1,1,m.manifestDigest));
+ hold.resolve();await pending;
+ const again=f.checkAck(m,other.entitlements.acknowledgeHistoricalFinalFixture(1,1,m.manifestDigest));
+ a.equal(old.committedAt,again.committedAt);a.notEqual(old.eventId,again.eventId);a.equal(other.entitlements.latestFinalFixture(1).revision,2);
+ a.equal(f.count("reward_final_event"),2);a.equal(f.count("reward_journal"),0)
+});

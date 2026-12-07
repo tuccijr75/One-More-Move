@@ -81,7 +81,7 @@ function jointIssuerContract(config,fixtureLifecycleSigner=null,finalAdmission=f
  const signer=fixtureLifecycleSigner===null?null:createFixtureLifecycleSigner(fixtureLifecycleSigner,config.onb,config.competition);
  if(finalAdmission&&config.competition.issuer===config.onb.audience)throw Object.assign(Error("CONFIG"),{code:"CONFIG"});
  const tuple=c=>[c.issuer,c.audience,c.scope,c.keyId,c.publicKey.export({type:"spki",format:"der"}).toString("hex")];
- return {verifier,signer,seal:hash(JSON.stringify(["joint-fixture-v1",tuple(config.onb),tuple(config.competition),...(signer?[["lifecycle-wire-v1",signer.seal]]:[]),...(finalAdmission?["final-admission-v1"]:[])]))};
+ return {verifier,signer,scope:config.competition.scope,seal:hash(JSON.stringify(["joint-fixture-v1",tuple(config.onb),tuple(config.competition),...(signer?[["lifecycle-wire-v1",signer.seal]]:[]),...(finalAdmission?["final-admission-v1"]:[])]))};
 }
 function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements=false,fixtureSettlement=false,joint=false,observeAccount=null,requireOutside=()=>{}}) {
  const need=requireThat;

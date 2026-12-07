@@ -1,5 +1,5 @@
 "use strict";
-const {finalManifestDigest}=require("./assertions.js");
+const {finalManifestDigest,validateFinalRows}=require("./assertions.js");
 
 // Synthetic operator-only staging. A successful admission is NOT an award.
 // It stores immutable verified final revisions, not amounts or wallet changes.
@@ -151,6 +151,28 @@ function attachEntitlements({db,tx,issuer,time,requireThat,exact,integer,joint=f
   const {receipt:r,attestation}=await currentJointFinal(slot,revision,manifestDigest);
   return signReceipt(r,attestation)
  }
- return Object.freeze(joint?{admitFinalFixture:admitJointFinal,acknowledgeFinalFixture:acknowledgeJointFinal,currentFinalFixture:currentJointFinal,latestFinalFixture,readFinalFixture}:{admitFinalFixture,latestFinalFixture,readFinalFixture});
+ // Historical fact only: no observeFinal, latest-revision check or new
+ // admission. The exact committed row is the only signing input. A historical
+ // receipt may also recover a locally latest row superseded at CH004.
+ function acknowledgeHistoricalFinalFixture(slot,revision,manifestDigest){
+  requireOutside();need(joint&&issuer.signer&&typeof issuer.scope==="string","JOINT_SOURCE_REQUIRED");
+  need(integer(slot,1,5200)&&integer(revision,1,Number.MAX_SAFE_INTEGER)&&typeof manifestDigest==="string"&&/^[a-f0-9]{64}$/.test(manifestDigest),"BAD_REVISION");
+  const {r,now}=tx(true,()=>{
+   const now=time(),stored=one("SELECT * FROM reward_final_manifest WHERE slot=? AND revision=?",slot,revision);
+   need(stored&&stored.digest===manifestDigest,"HISTORICAL_MANIFEST_UNAVAILABLE");
+   const r=receipt(stored);
+   need(integer(r.sequence,0,Number.MAX_SAFE_INTEGER)&&/^[a-f0-9]{64}$/.test(r.sourceDigest)&&r.publicationEvent==="result:"+slot+":"+revision&&integer(r.rowCount,0,512)&&integer(r.eligible,0,r.rowCount)&&r.held===r.rowCount-r.eligible&&integer(r.created,1,now),"STORED_MANIFEST_CONFLICT");
+   let rows,eligible;try{rows=JSON.parse(stored.rows_json);if(!Array.isArray(rows)||rows.length!==r.rowCount)throw Error("rows");eligible=validateFinalRows(issuer.scope,{...r,rows})}catch{need(false,"STORED_MANIFEST_CONFLICT")}
+   need(eligible===r.eligible&&finalManifestDigest(issuer.scope,{...r,rows})===manifestDigest,"STORED_MANIFEST_CONFLICT");
+   // Admission inserted the original event atomically with the manifest.
+   // Refuse an orphan or altered committed time; no caller-provided receipt.
+   need(one("SELECT 1 FROM reward_final_event WHERE slot=? AND revision=? AND created=? LIMIT 1",slot,revision,r.created),"STORED_MANIFEST_CONFLICT");
+   return {r,now}
+  });
+  // Only the existing clock floor can change; sign after our own commit.
+  // No source lookup, currentness token, account or economic write.
+  return issuer.signer.staged(r,now)
+ }
+ return Object.freeze(joint?{admitFinalFixture:admitJointFinal,acknowledgeHistoricalFinalFixture,acknowledgeFinalFixture:acknowledgeJointFinal,currentFinalFixture:currentJointFinal,latestFinalFixture,readFinalFixture}:{admitFinalFixture,latestFinalFixture,readFinalFixture});
 }
 module.exports=Object.freeze({FINAL_DDL,attachEntitlements});
