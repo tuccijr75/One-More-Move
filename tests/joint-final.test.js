@@ -11,7 +11,7 @@ function setup(t){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"omm-final-")),file=path.join(dir,"ledger.db"),handles=new Set();
  let now=NOW,clock=()=>now,source=null,accountHook=null,finalHook=null,paid=true,gen=0,parent=NOW+90*DAY,observed=[],finalObserved=[];
  function signed(purpose,fields,{ch=false,changes={},key}={}){
-  const cfg=ch?competition:onb,body=JSON.stringify({version:1,environment:"fixture",issuer:cfg.issuer,audience:cfg.audience,keyId:cfg.keyId,purpose,scope:SCOPE,eventId:"fixture-event-"+nonce(),issuedAt:now,expiresAt:now+1000,...fields,...changes});
+  const cfg=ch?competition:onb,body=JSON.stringify({version:1,environment:"fixture",issuer:cfg.issuer,audience:cfg.audience,keyId:cfg.keyId,purpose,scope:SCOPE,eventId:(purpose==="account_current"?"fixture-current-":"fixture-event-")+nonce(),issuedAt:now,expiresAt:purpose==="account_current"?Math.min(now+60000,fields.parentExpiresAt):now+1000,...fields,...changes});
   return {body,signature:sign(null,Buffer.from(body),key||(ch?c:o).privateKey).toString("hex")}
  }
  const raw=fn=>{const db=new DatabaseSync(file);try{return fn(db)}finally{db.close()}};

@@ -4,12 +4,13 @@
 const {KeyObject,verify,createHash,createPublicKey,sign,randomBytes}=require("node:crypto");
 const ID=/^fixture-[a-z0-9-]{1,80}$/;
 const LIFE_ID=/^fixture-life-[a-f0-9]{32}-[a-f0-9]{32}$/;
-const RESERVED_ID=/^fixture-(?:life|ack|staged)-/;
+const CURRENT_ID=/^fixture-current-[a-f0-9]{32}$/;
+const RESERVED_ID=/^fixture-(?:life|ack|staged|current)-/;
 const SUBJECT=/^fixture-sub-[a-f0-9]{64}$/;
 const HASH=/^[a-f0-9]{64}$/;
 const PURPOSE_LINK="link";
 const PURPOSE_FINAL="final";
-const MAX_BODY=256*1024, MAX_ROWS=512, MAX_TTL=600000;
+const MAX_BODY=256*1024, MAX_ROWS=512, MAX_TTL=600000, CURRENT_TTL=60000;
 class AssertionError extends Error{
  constructor(code){super(code);this.name="AssertionError";this.code=code;}
 }
@@ -44,7 +45,7 @@ function createFixtureVerifier(config,{joint=false,lifecycleWire=false,finalAdmi
   need(exact(a,[...common,...fields])&&a.version===1&&a.environment==="fixture"&&a.issuer===issuer&&a.audience===audience&&a.scope===scope&&a.keyId===keyId&&a.purpose===purpose&&match(a.eventId,ID),"ASSERTION_SCOPE");
   need(int(a.issuedAt,1,now)&&int(a.expiresAt,now+1,Number.MAX_SAFE_INTEGER)&&a.expiresAt-a.issuedAt<=MAX_TTL,"ASSERTION_TIME");
   if(lifecycleWire){
-   need(purpose==="account_lifecycle"?match(a.eventId,LIFE_ID):!RESERVED_ID.test(a.eventId),"EVENT_NAMESPACE");
+   need(purpose==="account_lifecycle"?match(a.eventId,LIFE_ID):purpose==="account_current"?match(a.eventId,CURRENT_ID):!RESERVED_ID.test(a.eventId),"EVENT_NAMESPACE");
    if(purpose==="account_lifecycle")need(Buffer.byteLength(body,"utf8")<=4096,"ENVELOPE")
   }
   return a;
@@ -90,7 +91,10 @@ function createFixtureVerifier(config,{joint=false,lifecycleWire=false,finalAdmi
  function verifyCurrent(envelope,now){
   need(joint,"ASSERTION_SCOPE");
   const a=authenticate(envelope,"account_current",now,["subject","generation","disposition","parentExpiresAt","observedAt"]);
-  need(match(a.subject,SUBJECT)&&int(a.generation,0,Number.MAX_SAFE_INTEGER)&&a.disposition==="active"&&int(a.observedAt,1,a.issuedAt)&&now-a.observedAt<=60000&&int(a.parentExpiresAt,now+1,Math.min(Number.MAX_SAFE_INTEGER,a.observedAt+90*86400000))&&a.expiresAt<=a.parentExpiresAt,"ACCOUNT_CURRENT");
+  need(match(a.subject,SUBJECT)&&int(a.generation,0,Number.MAX_SAFE_INTEGER)&&a.disposition==="active"&&int(a.observedAt,1,a.issuedAt)&&now-a.observedAt<=CURRENT_TTL&&int(a.parentExpiresAt,now+1,Math.min(Number.MAX_SAFE_INTEGER,a.observedAt+90*86400000))&&a.expiresAt<=a.parentExpiresAt,"ACCOUNT_CURRENT");
+  // Exact ONB wire lifetime; legacy unsigned joint fixtures keep their
+  // previous synthetic contract. Safe addition even near integer limits.
+  if(lifecycleWire)need(a.issuedAt===a.observedAt&&a.expiresAt===a.observedAt+Math.min(CURRENT_TTL,a.parentExpiresAt-a.observedAt),"ACCOUNT_CURRENT");
   return deepFreeze({subject:a.subject,generation:a.generation,parentExpiresAt:a.parentExpiresAt,observedAt:a.observedAt,eventId:a.eventId,digest:digest(envelope.body)});
  }
  function verifyFinalCurrent(envelope,now){
