@@ -15,6 +15,7 @@ self.onmessage=e=>{const q=e.data;tail=tail.then(async()=>{
    value=await host.play.view();
   }else if(q.kind==="clock"){clock=q.value;value=true}
   else if(q.kind==="refresh"){await host.cacheVerified({demolition:2,barricade:1,"spatial-anchor":1});value=await host.play.view()}
+  else if(q.kind==="uses")value=await host.play.pendingUses();
   else if(q.kind==="close"){host.close();host=null;value=true}
   else if(["start","command","view"].includes(q.kind))value=await host.play[q.kind](q.value);
   else throw Error("fixture request");

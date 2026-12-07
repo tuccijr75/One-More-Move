@@ -28,6 +28,13 @@ const manifest = {
     return [name.split(path.sep).join("/"), hash(fs.readFileSync(sourcePath(name)))];
   }))
 };
+// Generate the exact service worker from source and immutable asset hashes.
+// Exclude sw.js itself from its precache list to avoid a circular digest.
+const workerSource=fs.readFileSync(path.join(source,"offline-worker.js"),"utf8");
+const shellFiles=JSON.stringify(manifest.files);
+const version=hash(Buffer.from(workerSource+"\0"+shellFiles));
+const workerText='"use strict";\nconst OMM_SHELL_VERSION='+JSON.stringify(version)+';\nconst OMM_SHELL_FILES='+shellFiles+';\n'+workerSource;
+manifest.files["sw.js"]=hash(Buffer.from(workerText));
 const manifestText = JSON.stringify(manifest, null, 2) + "\n";
 if (!process.argv.includes("--check")) {
   fs.rmSync(target, { recursive: true, force: true });
@@ -37,6 +44,7 @@ if (!process.argv.includes("--check")) {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(sourcePath(name), dest);
   }
+  fs.writeFileSync(path.join(target, "sw.js"), workerText);
   fs.writeFileSync(path.join(target, "build-manifest.json"), manifestText);
 }
 const expected = [...Object.keys(manifest.files), "build-manifest.json"].sort();

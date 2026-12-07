@@ -130,3 +130,8 @@ const OMMRewardHost=OMMRewardEntry.load().catch(()=>{
  const notice=document.getElementById("omm-reward-status");if(notice){notice.textContent="Reward interface unavailable. Classic play is available.";notice.hidden=false}
  return null
 });
+
+// Web-only static shell cache. Failure to install never blocks ordinary play.
+if(location.protocol!=="file:"&&window.isSecureContext&&"serviceWorker" in navigator){
+ navigator.serviceWorker.register(new URL("sw.js",location.href),{scope:"./",updateViaCache:"none"}).catch(()=>{});
+}
