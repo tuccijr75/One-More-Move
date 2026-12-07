@@ -55,13 +55,13 @@ CREATE TRIGGER reward_no_delete BEFORE DELETE ON reward_journal
 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 `;
 
-function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements=false,fixtureSettlement=false,fixtureAscension=false,fixtureJoint=null,observeAccount=null,clock=Date.now}={}) {
+function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements=false,fixtureSettlement=false,fixtureAscension=false,fixtureJoint=null,fixtureLifecycleSigner=null,observeAccount=null,clock=Date.now}={}) {
   requireThat(typeof filename==="string"&&filename.length>0,"BAD_DATABASE");
   requireThat(integer(busyMs,0,5000),"BAD_TIMEOUT");
   requireThat(typeof clock==="function","BAD_CLOCK");
   const joint=fixtureJoint!==null;
-  requireThat(joint?fixtureIssuer===null&&!fixtureEntitlements&&!fixtureSettlement&&!fixtureAscension&&typeof observeAccount==="function":observeAccount===null,"JOINT_FIXTURE_CONFIG");
-  const issuer=joint?jointIssuerContract(fixtureJoint):fixtureIssuer===null?null:issuerContract(fixtureIssuer);
+  requireThat(joint?fixtureIssuer===null&&!fixtureEntitlements&&!fixtureSettlement&&!fixtureAscension&&typeof observeAccount==="function":observeAccount===null&&fixtureLifecycleSigner===null,"JOINT_FIXTURE_CONFIG");
+  const issuer=joint?jointIssuerContract(fixtureJoint,fixtureLifecycleSigner):fixtureIssuer===null?null:issuerContract(fixtureIssuer);
   requireThat(typeof fixtureEntitlements==="boolean"&&(!fixtureEntitlements||issuer),"FIXTURE_ISSUER_REQUIRED");
   requireThat(typeof fixtureSettlement==="boolean"&&(!fixtureSettlement||fixtureEntitlements),"FIXTURE_ENTITLEMENTS_REQUIRED");
   requireThat(typeof fixtureAscension==="boolean"&&(!fixtureAscension||fixtureSettlement),"FIXTURE_SETTLEMENT_REQUIRED");
@@ -234,7 +234,11 @@ function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements
     const accounts=attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements,fixtureSettlement,joint,observeAccount});
     // Joint identity fixture cannot expose legacy unscoped economic writers
     // or legacy settlement. Later admission/currentness uses reviewed gates.
-    if(joint)return Object.freeze({accounts:accounts.api,lifecycleFixture:accounts.lifecycleFixture,close:ledger.close});
+    if(joint)return Object.freeze({accounts:accounts.api,lifecycleFixture(envelope){
+      // Never join a surrounding transaction here. The receipt signer must
+      // be reachable only after this lifecycle transaction's own COMMIT.
+      requireThat(outer===null,"ACK_TRANSACTION");return accounts.lifecycleFixture(envelope);
+    },close:ledger.close});
     ledger.accounts=accounts.api;
     ledger.holdAccountFixture=accounts.holdFixture;
     if(fixtureEntitlements)ledger.entitlements=attachEntitlements({db,tx,issuer,time:accounts.time,requireThat,exact,integer});

@@ -1,8 +1,10 @@
 "use strict";
 // RWD-007: offline verifier and in-memory admission reference, synthetic only.
 // No live keys, network, account creation, session issuance or grant authority.
-const {KeyObject,verify,createHash}=require("node:crypto");
+const {KeyObject,verify,createHash,createPublicKey,sign,randomBytes}=require("node:crypto");
 const ID=/^fixture-[a-z0-9-]{1,80}$/;
+const LIFE_ID=/^fixture-life-[a-f0-9]{32}-[a-f0-9]{32}$/;
+const RESERVED_ID=/^fixture-(?:life|ack)-/;
 const SUBJECT=/^fixture-sub-[a-f0-9]{64}$/;
 const HASH=/^[a-f0-9]{64}$/;
 const PURPOSE_LINK="link";
@@ -22,7 +24,7 @@ function awardReference(scope,slot,subject){
  need(match(scope,ID)&&int(slot,1,5200)&&match(subject,SUBJECT),"AWARD_REFERENCE");
  return "fixture-award-"+digest(JSON.stringify(["weekly-award-v1",scope,slot,subject]));
 }
-function createFixtureVerifier(config,{joint=false}={}){
+function createFixtureVerifier(config,{joint=false,lifecycleWire=false}={}){
  need(exact(config,["issuer","audience","scope","keyId","publicKey"]),"CONFIG");
  const {issuer,audience,scope,keyId,publicKey}=config;
  need([issuer,audience,scope,keyId].every(x=>match(x,ID))&&publicKey instanceof KeyObject&&publicKey.type==="public"&&publicKey.asymmetricKeyType==="ed25519","CONFIG");
@@ -37,6 +39,10 @@ function createFixtureVerifier(config,{joint=false}={}){
   need(JSON.stringify(a)===body,"ENCODING");
   need(exact(a,[...common,...fields])&&a.version===1&&a.environment==="fixture"&&a.issuer===issuer&&a.audience===audience&&a.scope===scope&&a.keyId===keyId&&a.purpose===purpose&&match(a.eventId,ID),"ASSERTION_SCOPE");
   need(int(a.issuedAt,1,now)&&int(a.expiresAt,now+1,Number.MAX_SAFE_INTEGER)&&a.expiresAt-a.issuedAt<=MAX_TTL,"ASSERTION_TIME");
+  if(lifecycleWire){
+   need(purpose==="account_lifecycle"?match(a.eventId,LIFE_ID):!RESERVED_ID.test(a.eventId),"EVENT_NAMESPACE");
+   if(purpose==="account_lifecycle")need(Buffer.byteLength(body,"utf8")<=4096,"ENVELOPE")
+  }
   return a;
  }
  function verifyLink(envelope,expected,now){
@@ -74,6 +80,7 @@ function createFixtureVerifier(config,{joint=false}={}){
   need(joint,"ASSERTION_SCOPE");
   const a=authenticate(envelope,"account_lifecycle",now,["subject","generation","disposition","effectiveAt"]);
   need(match(a.subject,SUBJECT)&&int(a.generation,0,Number.MAX_SAFE_INTEGER)&&["revoked","held","erasing","erased","active"].includes(a.disposition)&&int(a.effectiveAt,1,a.issuedAt),"LIFECYCLE_SHAPE");
+  if(lifecycleWire)need(a.generation>=1&&["revoked","held","erasing"].includes(a.disposition),"LIFECYCLE_SHAPE");
   return deepFreeze({subject:a.subject,generation:a.generation,disposition:a.disposition,effectiveAt:a.effectiveAt,eventId:a.eventId,eventDigest:digest(JSON.stringify(["omm-lifecycle-v1","fixture",scope,a.subject,a.generation,a.disposition,a.effectiveAt])),assertionDigest:digest(envelope.body)});
  }
  function verifyCurrent(envelope,now){
@@ -108,11 +115,29 @@ function stableFixtureSubject(scope,anchor){
  need(scope==="fixture-omm-joint-v1"&&match(anchor,/^[a-f0-9]{32}$/),"SUBJECT_SCOPE");
  return "fixture-sub-"+digest(JSON.stringify(["omm-rwd-subject-v1","fixture",scope,anchor]));
 }
-function createJointFixtureVerifier(config){
+function createJointFixtureVerifier(config,{lifecycleWire=false}={}){
  need(exact(config,["onb","competition"]),"CONFIG");
  const {onb,competition}=config;
- const a=createFixtureVerifier(onb,{joint:true}),b=createFixtureVerifier(competition);
+ const a=createFixtureVerifier(onb,{joint:true,lifecycleWire}),b=createFixtureVerifier(competition,{lifecycleWire});
  need(onb.scope==="fixture-omm-joint-v1"&&competition.scope===onb.scope&&onb.audience===competition.audience&&onb.issuer!==competition.issuer&&onb.keyId!==competition.keyId&&!onb.publicKey.equals(competition.publicKey),"CONFIG");
  return Object.freeze({verifyLink:a.verifyLink,verifyLifecycle:a.verifyLifecycle,verifyCurrent:a.verifyCurrent,verifyFinal:b.verifyFinal});
 }
-module.exports=Object.freeze({createFixtureVerifier,createFixtureAdmission,createJointFixtureVerifier,stableFixtureSubject,awardReference,AssertionError});
+// Isolated RWD signer. Private KeyObject stays in the host closure; no
+// generic signing API is exposed by openLedger. Only a committed receipt
+// returned by the existing lifecycle transaction can reach this function.
+function createFixtureLifecycleSigner(config,onb,competition){
+ need(exact(config,["issuer","audience","keyId","publicKey","privateKey"]),"ACK_CONFIG");
+ const {issuer,audience,keyId,publicKey,privateKey}=config;
+ need(onb.issuer==="fixture-onb"&&onb.audience==="fixture-rewards"&&issuer===onb.audience&&audience===onb.issuer&&match(keyId,ID)&&keyId!==onb.keyId&&keyId!==competition.keyId,"ACK_CONFIG");
+ need(publicKey instanceof KeyObject&&publicKey.type==="public"&&publicKey.asymmetricKeyType==="ed25519"&&privateKey instanceof KeyObject&&privateKey.type==="private"&&privateKey.asymmetricKeyType==="ed25519"&&createPublicKey(privateKey).equals(publicKey)&&!publicKey.equals(onb.publicKey)&&!publicKey.equals(competition.publicKey),"ACK_CONFIG");
+ const scope=onb.scope;
+ const seal=[issuer,audience,keyId,publicKey.export({type:"spki",format:"der"}).toString("hex")];
+ function acknowledge(receipt,request,now){
+  need(exact(receipt,["originalEventId","subject","generation","disposition","eventDigest","committedAt"])&&receipt.originalEventId===request.eventId&&match(receipt.originalEventId,LIFE_ID)&&receipt.subject===request.subject&&receipt.generation===request.generation&&receipt.disposition===request.disposition&&receipt.eventDigest===digest(JSON.stringify(["omm-lifecycle-v1","fixture",scope,request.subject,request.generation,request.disposition,request.effectiveAt])),"ACK_BINDING");
+  need(int(now,request.issuedAt,Number.MAX_SAFE_INTEGER-MAX_TTL)&&now<request.expiresAt&&int(receipt.committedAt,request.effectiveAt,now),"ACK_TIME");
+  const body=JSON.stringify({version:1,environment:"fixture",issuer,audience,keyId,purpose:"account_lifecycle_ack",scope,eventId:"fixture-ack-"+randomBytes(16).toString("hex"),issuedAt:now,expiresAt:now+MAX_TTL,...receipt});
+  return Object.freeze({body,signature:sign(null,Buffer.from(body,"utf8"),privateKey).toString("hex")})
+ }
+ return Object.freeze({seal:Object.freeze(seal),acknowledge})
+}
+module.exports=Object.freeze({createFixtureVerifier,createFixtureAdmission,createJointFixtureVerifier,createFixtureLifecycleSigner,stableFixtureSubject,awardReference,AssertionError});

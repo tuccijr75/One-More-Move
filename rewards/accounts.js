@@ -3,7 +3,7 @@
 // RWD-007B: trusted, offline fixture adapter only. Not an HTTP/session-cookie API.
 // No real identity, external key, production database, or client grant authority.
 const {randomBytes,createHash}=require("node:crypto");
-const {createFixtureVerifier,createJointFixtureVerifier}=require("./assertions.js");
+const {createFixtureVerifier,createJointFixtureVerifier,createFixtureLifecycleSigner}=require("./assertions.js");
 const HASH=/^[a-f0-9]{64}$/,CHALLENGE=/^fixture-link-[a-f0-9]{32}$/;
 const LINK_MS=600000,IDLE_MS=86400000,ABS_MS=30*86400000;
 const ACCOUNT_DDL=`
@@ -76,10 +76,11 @@ function issuerContract(config) {
  const seal=hash(JSON.stringify([1,config.issuer,config.audience,config.scope,config.keyId,config.publicKey.export({type:"spki",format:"der"}).toString("hex")]));
  return {verifier,seal};
 }
-function jointIssuerContract(config){
- const verifier=createJointFixtureVerifier(config);
+function jointIssuerContract(config,fixtureLifecycleSigner=null){
+ const verifier=createJointFixtureVerifier(config,{lifecycleWire:fixtureLifecycleSigner!==null});
+ const signer=fixtureLifecycleSigner===null?null:createFixtureLifecycleSigner(fixtureLifecycleSigner,config.onb,config.competition);
  const tuple=c=>[c.issuer,c.audience,c.scope,c.keyId,c.publicKey.export({type:"spki",format:"der"}).toString("hex")];
- return {verifier,seal:hash(JSON.stringify(["joint-fixture-v1",tuple(config.onb),tuple(config.competition)]))};
+ return {verifier,signer,seal:hash(JSON.stringify(["joint-fixture-v1",tuple(config.onb),tuple(config.competition),...(signer?[["lifecycle-wire-v1",signer.seal]]:[])]))};
 }
 function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements=false,fixtureSettlement=false,joint=false,observeAccount=null}) {
  const need=requireThat;
@@ -246,7 +247,12 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
  }
  function lifecycleFixture(envelope){
   need(joint,"JOINT_FIXTURE_REQUIRED");
-  return tx(true,()=>{
+  // Capture the exact input before calling the trusted fixture clock.
+  // The signed transport bytes used for post-commit readback must be the
+  // same bytes verified and stored by the transaction.
+  need(exact(envelope,["body","signature"]),"ENVELOPE");
+  envelope=Object.freeze({body:envelope.body,signature:envelope.signature});
+  const receipt=tx(true,()=>{
    const now=time(),e=issuer.verifier.verifyLifecycle(envelope,now);
    need(!one("SELECT 1 FROM reward_link_event WHERE event_id=?",e.eventId),"EVENT_CONFLICT");
    const seen=one("SELECT * FROM reward_lifecycle_event WHERE event_id=?",e.eventId);
@@ -278,7 +284,11 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
    need(one("SELECT count(*) n FROM reward_lifecycle_event").n<20000,"FIXTURE_CAPACITY");
    run("INSERT INTO reward_lifecycle_event VALUES(?,?,?,?,?,?,?,?)",e.eventId,a.id,e.generation,e.disposition,e.effectiveAt,e.eventDigest,e.assertionDigest,now);
    return receipt(one("SELECT * FROM reward_lifecycle_event WHERE event_id=?",e.eventId),e.subject)
-  })
+  });
+  // tx() returns only AFTER COMMIT. An acknowledgement failure leaves the
+  // durable event recoverable via the same or fresh authenticated request.
+  if(!issuer.signer)return receipt;
+  return issuer.signer.acknowledge(receipt,JSON.parse(envelope.body),clock())
  }
  return {api:Object.freeze({issueChallenge,completeLink,wallet,purchase,recover,history,availableInventory,shopContext,rotate,logout,...(joint?{}:{revokeAll})}),holdFixture,time,authenticated,lifecycleFixture};
 }
