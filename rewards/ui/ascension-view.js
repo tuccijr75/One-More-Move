@@ -17,7 +17,7 @@ const OMMAscensionView=(()=>{
   const best=el("span","hidden","");best.id="best";header.append(brand,meta,stats,best);section.append(header);
   // Optional shared store controller supplied by the host. Opening does
   // not replace the board, abandon the run or change its loadout.
-  let storeOverlay=null;
+  let storeOverlay=null,unsubscribeShop=null;
   if(shop){
    storeOverlay=OMMShop.mountOverlay(root,shop,{onClose(){const s=controller.getState();if(!s.run?.active&&!s.busy)void controller.refresh()}});
    const openStore=btn("Reward Store","store",()=>storeOverlay.open(openStore));
@@ -57,12 +57,12 @@ const OMMAscensionView=(()=>{
    if(active||!s.run||s.run.runId!==lastRunId)preparing=false;
    lastRunId=s.run?.runId??null;
    prepare.hidden=active||!!s.run&&!preparing;play.hidden=!active;terminal.hidden=!s.run||active||preparing;
-   notice.textContent=s.notice??(s.busy?"Synchronizing…":s.status==="connected"?"":s.status==="disconnected"?"Account not connected.":"Account state unavailable.");
+   notice.textContent=s.notice??(s.busy?(s.status==="local_ready"?"Saving…":"Synchronizing…"):s.status==="local_ready"?(s.pendingConsumption?"Inventory changes saved locally.":""):s.status==="connected"?"":s.status==="disconnected"?"Account not connected.":"Account state unavailable.");
    prepare.replaceChildren();terminal.replaceChildren();slots.replaceChildren();target.replaceChildren();controls.replaceChildren();focus.replaceChildren();actions.replaceChildren();
    if(!active){
     difficulty.textContent=s.difficulty.toUpperCase();seedLabel.textContent="";for(const id of ["turns","stage","focus"])document.getElementById(id).textContent="—";
     if(s.run&&!s.run.active){
-     terminal.append(el("h2","",s.run.state.gameOver?"Run complete":"Run closed"),el("p","omm-asc-result","Turns survived: "+s.run.state.turns+" · Stage "+s.run.state.stage),el("p","","Unused reservations released after confirmed closure. Equipment retained."));
+     terminal.append(el("h2","",s.run.state.gameOver?"Run complete":"Run closed"),el("p","omm-asc-result","Turns survived: "+s.run.state.turns+" · Stage "+s.run.state.stage),el("p","",s.status==="local_ready"?"Unused consumables available for the next run. Equipment retained.":"Unused reservations released after confirmed closure. Equipment retained."));
      const startAgain=btn("Prepare new run","new",()=>{preparing=true;render(controller.getState());section.querySelector('[data-asc-focus="difficulty"]')?.focus()});terminal.append(startAgain);
     }
     prepare.append(el("h2","","Prepare Ascension"));
@@ -124,7 +124,8 @@ const OMMAscensionView=(()=>{
   });
   canvas.addEventListener("keyup",e=>{if(!storeOverlay?.isOpen()&&e.key===" "&&controller.getState().run?.state.holdSpace){e.preventDefault();ability("time-end")}});
   const unsub=controller.subscribe(render),timer=setInterval(updateClock,250);
-  return Object.freeze({dispose(){unmounted=true;clearInterval(timer);unsub();storeOverlay?.dispose();section.remove()}});
+  if(shop)unsubscribeShop=shop.subscribe(s=>{const game=controller.getState();if(!s.busy&&s.status==="connected"&&game.status==="local_ready"&&!game.run?.active)void controller.refresh()});
+  return Object.freeze({dispose(){unmounted=true;clearInterval(timer);unsub();unsubscribeShop?.();storeOverlay?.dispose();section.remove()}});
  }
  return Object.freeze({mount});
 })();

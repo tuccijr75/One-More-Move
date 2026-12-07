@@ -47,6 +47,35 @@
   button("Abandon").click();assert(document.activeElement.textContent==="Continue playing","safe abandon focus");button("Continue playing").click();assert(commands===1,"cancel abandon no dispatch");
   button("Abandon").click();button("Abandon run").click();await tick();assert(button("Prepare new run")&&root.querySelector(".omm-asc-result").textContent.includes("Turns survived"),"terminal summary");if(capture("terminal"))return;
   button("Prepare new run").click();const difficulty=root.querySelector('[data-asc-focus="difficulty"]');difficulty.value="hard";difficulty.dispatchEvent(new Event("change"));assert(button("Start Ascension")&&ui.getState().difficulty==="hard","new-run preparation remains visible after selection");
+  // Same mounted component, now exercising the local controller contract.
+  // The DOM fixture supplies canonical engine snapshots; actual local SQLite
+  // commits and canonical dispatch are independently tested in Node.
+  mount.dispose();ui.dispose();
+  const localUI=OMMAscension.createAscension({now:()=>now}),localMount=OMMAscensionView.mount(root,localUI,{seed:()=>777});
+  try{
+   let localView={run:F.initial,timing:timing(F.initial),available:{[F.loadout.equipment]:1},pendingConsumption:0},localCommands=0;
+   const local={view:()=>structuredClone(localView),start:()=>{throw Error("unexpected new run")},command:req=>{
+    localCommands++;
+    if(req.expectedRevision!==localView.run.revision)throw Error("stale local command");
+    if(req.action.type==="reward"&&req.action.slot===1){localView={run:F.spent,timing:timing(F.spent),available:{[F.loadout.equipment]:1},pendingConsumption:1}}
+    else if(req.action.type==="abandon")localView={run:F.terminal,timing:null,available:{[F.loadout.equipment]:1,snare:1},pendingConsumption:1};
+    else throw Error("unexpected local action");
+    return {accepted:true,view:structuredClone(localView)};
+   }};
+   const forbidden=()=>{throw Error("remote call")};
+   await localUI.setAccess({local,shop:{view:forbidden,setConnected:forbidden}});
+   assert(localUI.getState().status==="local_ready"&&button("Demolition")&&!button("Demolition").disabled,"local adapter restores active board");
+   await localUI.connection(false);
+   assert(!button("Demolition").disabled,"connection loss leaves owned reward usable");
+   button("Demolition").click();clickTile(localUI.getState().target.options[0].position);await tick();
+   assert(localCommands===1&&localUI.getState().pendingConsumption===1&&button("Demolition").disabled,"local activation consumes charge before any synchronization");
+   assert(localUI.canAct()&&!button("Abandon").disabled&&[...root.querySelectorAll(".omm-asc-controls button")].some(b=>b.textContent==="→"&&!b.disabled),"pending consumption does not disable ordinary controls");
+   assert(root.querySelector(".omm-asc-notice").textContent==="Inventory changes saved locally.","quiet local save feedback");
+   await localUI.connection(true);assert(localUI.getState().run.revision===F.spent.revision&&localCommands===1,"reconnect does not redispatch gameplay");
+   button("Abandon").click();button("Abandon run").click();await tick();
+   assert(localUI.getState().run.active===false&&root.querySelector(".omm-asc-result")?.parentElement.textContent.includes("Unused consumables available for the next run"),"local closure does not claim server confirmation");
+   button("Prepare new run").click();assert(button("Start Ascension")&&!button("Start Ascension").disabled,"unsettled consumption does not block next run");
+  }finally{localMount.dispose();localUI.dispose()}
   receipt.textContent="PASS "+checks.length+" / "+checks.length+" — "+checks.join("; ");document.body.dataset.result="pass";
   // Leave the actual rendered terminal state for the DOM evidence.
  }catch(e){receipt.textContent="FAIL "+checks.length+" — "+e.message;document.body.dataset.result="fail"}

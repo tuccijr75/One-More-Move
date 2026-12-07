@@ -61,6 +61,7 @@ function available(data){
  if(data.run?.active)for(const slot of data.run.state.ascension.run.slots.slice(1))if(slot?.remaining&&inventory[slot.id]>0){if(--inventory[slot.id]===0)delete inventory[slot.id]}
  return inventory
 }
+function inventoryProjection(data){return {inventory:effective(data),available:available(data),activeRun:!!data.run?.active}}
 function createLocalPlay({read,commit,now}){
  let cached=null,disposed=false;
  function record(){requireLocal(!disposed,"LOCAL_DETACHED");const r=read();requireLocal(r,"LOCAL_NOT_VERIFIED");return r}
@@ -100,7 +101,11 @@ function createLocalPlay({read,commit,now}){
   // Compute the public view before the durable commit: an invalid local clock
   // must not turn an already committed action into an apparent failure.
   const view=projection(data);
-  try{commit(old.digest,data);cached=handle?{runId:data.run.runId,revision:data.run.revision,handle}:null;return view}
+  try{const saved=commit(old.digest,data,old.data);cached=handle?{runId:data.run.runId,revision:data.run.revision,handle}:null;
+   // A concurrent verified-inventory refresh may merge only inventory,
+   // never gameplay/uses. Project inventory from that actual committed row.
+   return {...view,...inventoryProjection(saved.data)}
+  }
   catch(e){cached=null;throw e}
  }
  function start(input){
@@ -145,4 +150,4 @@ function createLocalPlay({read,commit,now}){
   // Host-only settlement input; no acknowledgment or live authority granted.
   pendingUses:()=>copy(record().data.uses),dispose(){disposed=true;cached=null}});
 }
-module.exports=Object.freeze({createLocalPlay,encodeLocal,decodeLocal});
+module.exports=Object.freeze({createLocalPlay,encodeLocal,decodeLocal,inventoryProjection});

@@ -16,7 +16,7 @@ const OMMAscension=(()=>{
  const directions=["north","south","west","east"];
  const copy=x=>structuredClone(x);
  const freeze=x=>{if(x&&typeof x==="object"&&!Object.isFrozen(x)){for(const v of Object.values(x))freeze(v);Object.freeze(x)}return x};
- const empty=()=>({status:"disconnected",busy:false,run:null,timing:null,sampled:0,inventory:null,loadout:{equipment:null,consumables:[]},difficulty:"standard",pending:false,notice:null,target:null,abandon:false});
+ const empty=()=>({status:"disconnected",busy:false,run:null,timing:null,sampled:0,inventory:null,loadout:{equipment:null,consumables:[]},difficulty:"standard",pending:false,pendingConsumption:0,notice:null,target:null,abandon:false});
  function checkedRun(r){
   if(!r||!int(r.runId,1,Number.MAX_SAFE_INTEGER)||!int(r.revision,1,Number.MAX_SAFE_INTEGER)||!(/^[a-f0-9]{64}$/).test(r.digest)||typeof r.active!=="boolean")throw Error("INVALID_RUN");
   const s=r.state,a=s?.ascension?.run;
@@ -76,8 +76,9 @@ const OMMAscension=(()=>{
   const listeners=new Set(),current=g=>!disposed&&g===generation;
   const publish=s=>{state=freeze(s);for(const fn of [...listeners])try{fn(state)}catch{}};
   const clock=()=>cooldown(state.timing,state.sampled,now());
-  const canAct=()=>state.status==="connected"&&!state.busy&&!state.pending&&state.run?.active&&state.timing&&!state.timing.fixtureLimitReached;
-  const canStart=()=>state.status==="connected"&&!state.busy&&!state.pending&&!state.run?.active&&state.inventory!==null;
+  const ready=()=>state.status==="local_ready"||state.status==="connected"&&!state.pending;
+  const canAct=()=>ready()&&!state.busy&&state.run?.active&&state.timing&&!state.timing.fixtureLimitReached;
+  const canStart=()=>ready()&&!state.busy&&!state.run?.active&&state.inventory!==null;
   function newer(r){
    const old=state.run;
    if(old&&r&&r.runId<old.runId)throw Error("STALE_VIEW");
@@ -113,6 +114,32 @@ const OMMAscension=(()=>{
    }catch(e){if(current(g))publish({...state,busy:false,status:e?.code==="SESSION_UNAVAILABLE"?"reauthentication_required":"unavailable",notice:"State not confirmed. Saved requests are preserved."});return false}
    finally{if(current(g)&&reconnectQueued){reconnectQueued=false;void work(reconnect,true)}}
   }
+  // The local adapter owns durable gameplay, not account settlement. All
+  // calls in this path are local; connectivity notifications read the cache
+  // only. Host synchronization is independent and must not set busy.
+  async function localWork(fn){
+   if(disposed||!access?.local||state.busy)return false;
+   const g=generation,b=access.local;
+   publish({...state,busy:true,notice:null,target:null,abandon:false});
+   try{
+    const result=await fn(b);if(!current(g))return false;
+    const v=result.view;
+    if(!v||typeof result.accepted!=="boolean"||!int(v.pendingConsumption,0,Number.MAX_SAFE_INTEGER))throw Error("INVALID_LOCAL_VIEW");
+    const r=newer(v.run===null?null:checkedRun(v.run));
+    if(!r&&state.run)throw Error("RUN_UNCONFIRMED");
+    const discovery=r?.active?checkedDiscovery({run:r,timing:{...v.timing,fixtureLimitReached:false}}):null;
+    if(!r?.active&&v.timing!==null)throw Error("INVALID_TIMING");
+    const inv=inventoryView({available:v.available,activeRun:!!r?.active,pending:null,catalogVersion:CATALOG_VERSION});
+    let loadout=state.loadout;
+    if(!r?.active&&!createRun({mode:"ASCENSION",runId:1,inventory:inv.inventory,loadout}).ok)loadout={equipment:null,consumables:[]};
+    publish({...state,status:"local_ready",busy:false,run:r,timing:discovery?.timing??null,sampled:now(),inventory:inv.inventory,loadout,pending:false,pendingConsumption:v.pendingConsumption,notice:result.accepted?null:"Action not available."});
+    return result.accepted;
+   }catch(e){
+    if(current(g))publish({...state,status:"unavailable",busy:false,notice:"Local state could not be saved or read. Saved progress is preserved."});
+    return false;
+   }finally{if(current(g)&&reconnectQueued){reconnectQueued=false;void localWork(async local=>({accepted:true,view:await local.view()}))}}
+  }
+  const localRefresh=()=>state.busy?(reconnectQueued=true,Promise.resolve(true)):localWork(async local=>({accepted:true,view:await local.view()}));
   async function reconnect(b){
    // Only the existing purchase coordinator can resolve its own pending row.
    if(typeof b.shop.setConnected==="function")await b.shop.setConnected(true);
@@ -120,9 +147,9 @@ const OMMAscension=(()=>{
   }
   function setAccess(next){
    if(disposed)return Promise.resolve(false);
-   if(next!==null&&(!next.shop||typeof next.shop.view!=="function"||!next.run||!["start","command","setConnected"].every(k=>typeof next.run[k]==="function")))throw TypeError("Ascension adapter");
-   generation++;reconnectQueued=false;access?.run.dispose?.();access=next;publish({...empty(),status:next?"unavailable":"disconnected"});
-   return next?work(reconnect,true):Promise.resolve(false);
+   if(next!==null&&(next.local?!["view","start","command"].every(k=>typeof next.local[k]==="function"):(!next.shop||typeof next.shop.view!=="function"||!next.run||!["start","command","setConnected"].every(k=>typeof next.run[k]==="function"))))throw TypeError("Ascension adapter");
+   generation++;reconnectQueued=false;access?.local?.dispose?.();access?.run?.dispose?.();access=next;publish({...empty(),status:next?"unavailable":"disconnected"});
+   return next?(next.local?localRefresh():work(reconnect,true)):Promise.resolve(false);
   }
   function select(equipment,consumables){
    if(!canStart()||!Array.isArray(consumables))return false;
@@ -133,7 +160,7 @@ const OMMAscension=(()=>{
   function start(seed){
    if(!canStart()||!int(seed,0,0xffffffff)||!createRun({mode:"ASCENSION",runId:1,loadout:state.loadout,inventory:state.inventory}).ok)return Promise.resolve(false);
    const request={seed,difficulty:state.difficulty,loadout:copy(state.loadout)};
-   return work(b=>b.run.start(request));
+   return access?.local?localWork(async b=>({accepted:true,view:await b.start(request)})):work(b=>b.run.start(request));
   }
   function dispatch(action){
    if(!canAct())return Promise.resolve(false);
@@ -141,7 +168,8 @@ const OMMAscension=(()=>{
    else if(action.type==="reward"){if(!plan(state.run,action.slot,action.target,clock()))return Promise.resolve(false)}
    else if(!moveAllowed(state.run,action,clock()))return Promise.resolve(false);
    const {runId,revision,digest}=state.run;
-   return work(b=>b.run.command({runId,expectedRevision:revision,expectedDigest:digest,action:copy(action)}));
+   const request={runId,expectedRevision:revision,expectedDigest:digest,action:copy(action)};
+   return access?.local?localWork(b=>b.command(request)):work(b=>b.run.command(request));
   }
   function choose(slot){
    if(!canAct()||!int(slot,0,2))return false;
@@ -171,12 +199,12 @@ const OMMAscension=(()=>{
   return Object.freeze({getState:()=>state,clock,canAct,canStart,setAccess,select,start,dispatch,choose,chooseTarget,point,
    subscribe(fn){listeners.add(fn);fn(state);return()=>listeners.delete(fn)},
    difficulty(value){if(canStart()&&["standard","hard","hardcore"].includes(value)){publish({...state,difficulty:value});return true}return false},
-   refresh(){return work(reconnect,true)},
-   connection(value){if(!access||disposed)return Promise.resolve(false);if(value){if(state.busy){reconnectQueued=true;return Promise.resolve(true)}return work(reconnect,true)}
+   refresh(){return access?.local?localRefresh():work(reconnect,true)},
+   connection(value){if(!access||disposed)return Promise.resolve(false);if(access.local)return value?localRefresh():Promise.resolve(true);if(value){if(state.busy){reconnectQueued=true;return Promise.resolve(true)}return work(reconnect,true)}
     reconnectQueued=false;const g=generation;try{Promise.resolve(access.run.setConnected(false)).catch(()=>{})}catch{}if(current(g))publish({...state,notice:"Synchronizing…"});return Promise.resolve(true)},
    cancel(){if(!state.busy)publish({...state,target:null,abandon:false,notice:null})},
    abandon(){if(canAct())publish({...state,target:null,abandon:true})},
-   dispose(){generation++;disposed=true;access?.run.dispose?.();access=null;listeners.clear();state=freeze(empty())}
+   dispose(){generation++;disposed=true;access?.local?.dispose?.();access?.run?.dispose?.();access=null;listeners.clear();state=freeze(empty())}
   });
  }
  return Object.freeze({createAscension,choices,plan,moveAllowed});

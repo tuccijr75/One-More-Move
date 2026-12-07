@@ -502,3 +502,76 @@ test("F conflicting cache refresh is retained for review, not applied over the a
  a.deepEqual(l.view().run,spent.view.run);a.equal(l.pendingUses().length,1);a.equal(l.view().inventory.barricade,1);
  f.at(1000);a((await l.command(localWire(l.view(),move("R")))).accepted);l.dispose()
 });
+
+test("G existing controller uses local persistence without any account or legacy command calls",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition","barricade"]);const j=localJournal(t,f);
+ const local=j.j.bindLocal(f.l.accounts,x.token,{now:()=>f.now()});
+ const ui=UI.createAscension({now:()=>f.now()-BASE});t.after(()=>ui.dispose());
+ const forbidden=()=>{throw Error("remote call in local gameplay")};
+ a(await ui.setAccess({local,shop:{view:forbidden,setConnected:forbidden},run:{dispose(){}}}));
+ a.equal(ui.getState().status,"local_ready");a(ui.select(null,["demolition","barricade"]));a(await ui.connection(false));a(await ui.start(777));
+ a(ui.choose(1));a(await ui.chooseTarget(ui.getState().target.options[0]));
+ a.equal(ui.getState().pendingConsumption,1);a.equal(ui.getState().run.slots[1].remaining,0);
+ a(ui.canAct());f.at(2000);a(await ui.dispatch(move("R")));const saved=ui.getState().run;
+ a(await ui.connection(true));a.deepEqual(ui.getState().run,saved);a(ui.canAct());
+ ui.abandon();a(await ui.dispatch({type:"abandon"}));a(ui.canStart());a.equal(ui.getState().inventory.demolition,undefined);a.equal(ui.getState().inventory.barricade,1);
+ a(ui.select(null,["barricade"]));a(await ui.start(777));a.equal(ui.getState().run.runId,2);a.equal(ui.getState().pendingConsumption,1);
+});
+test("G local controller restores saved run and fences detached asynchronous reads",async t=>{
+ const f=setup(t),x=link(f),y=link(f,2);equip(f,x,["demolition"]);equip(f,y,["snare"]);const j=localJournal(t,f);
+ let local=j.j.bindLocal(f.l.accounts,x.token,{now:()=>f.now()});const ui=UI.createAscension({now:()=>f.now()-BASE});t.after(()=>ui.dispose());
+ await ui.setAccess({local});a(ui.select(null,["demolition"]));a(await ui.start(777));a(ui.choose(1));a(await ui.chooseTarget(ui.getState().target.options[0]));
+ const saved=ui.getState().run;await ui.setAccess(null);local=j.j.resumeLocal(x.accountId,{now:()=>f.now()});a(await ui.setAccess({local}));a.deepEqual(ui.getState().run,saved);a(ui.canAct());
+ let release;const delayed={view:()=>new Promise(r=>release=r),start:()=>{},command:()=>{}};
+ const wait=ui.setAccess({local:delayed});const other=j.j.bindLocal(f.l.accounts,y.token,{now:()=>f.now()});a(await ui.setAccess({local:other}));
+ release({run:saved,available:{},pendingConsumption:1,timing:null});a.equal(await wait,false);a.equal(ui.getState().run,null);a.equal(ui.getState().inventory.snare,1);
+});
+test("G local refresh requested during commit reads saved state after completion",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const j=localJournal(t,f);
+ const handle=j.j.bindLocal(f.l.accounts,x.token,{now:()=>f.now()});let release;
+ const local={...handle,async command(req){const result=await handle.command(req);await new Promise(r=>release=r);return result}};
+ const ui=UI.createAscension({now:()=>f.now()-BASE});t.after(()=>ui.dispose());await ui.setAccess({local});a(ui.select(null,["demolition"]));a(await ui.start(777));a(ui.choose(1));
+ const action=ui.chooseTarget(ui.getState().target.options[0]);while(!release)await new Promise(r=>setTimeout(r,1));
+ a(await ui.connection(false));a(await ui.connection(true));release();a(await action);
+ for(let i=0;i<100&&ui.getState().busy;i++)await new Promise(r=>setTimeout(r,5));
+ a.equal(ui.getState().pendingConsumption,1);a.equal(ui.getState().run.slots[1].remaining,0);a(ui.canAct());
+});
+
+test("G exact purchase reconnect refreshes effective local ownership without restoring spent items",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition","barricade"]);const j=localJournal(t,f);
+ const local=j.j.bindLocal(f.l.accounts,x.token,{now:()=>f.now()});
+ const ui=UI.createAscension({now:()=>f.now()-BASE});t.after(()=>ui.dispose());await ui.setAccess({local});
+ a(ui.select(null,["demolition","barricade"]));a(await ui.start(777));a(ui.choose(1));a(await ui.chooseTarget(ui.getState().target.options[0]));
+ const saved=ui.getState().run,balance=f.l.accounts.wallet(x.token).balance;
+ let calls=0;const lost={...f.l.accounts,purchase(token,req){calls++;f.l.accounts.purchase(token,req);throw Error("lost purchase response")}};
+ const interrupted=j.j.bind(lost,x.token);
+ a.throws(()=>interrupted.purchase({rewardId:"demolition",quantity:1,catalogVersion:1,total:200}),/lost purchase/);
+ const before=interrupted.view();a.equal(before.activeRun,true);a.equal(before.inventory.demolition,undefined);a(before.pending);
+ a(ui.canAct());f.at(2000);a(await ui.dispatch(move("R")));const latest=ui.getState().run;
+ const shop=j.j.bind(f.l.accounts,x.token);a.equal(shop.setConnected(true).outcome,"confirmed");
+ const synced=shop.view();a.equal(synced.activeRun,true);a.equal(synced.inventory.demolition,1);a.equal(synced.available.barricade,undefined);a.equal(synced.available.demolition,1);
+ a.equal(synced.balance,balance-200);a.equal(synced.pending,null);a.equal(shop.setConnected(true).outcome,"none");
+ a.equal(calls,1);a.equal(local.pendingUses().length,1);a.deepEqual(local.view().run,latest);a.equal(local.view().run.slots[1].remaining,0);a(latest.revision>saved.revision);
+ a(await ui.connection(true));a.deepEqual(ui.getState().run,latest);a(ui.canAct());
+ ui.abandon();a(await ui.dispatch({type:"abandon"}));a.equal(ui.getState().inventory.demolition,1);a.equal(ui.getState().inventory.barricade,1);
+});
+test("G cache refresh during canonical command merges only new verified inventory",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const j=localJournal(t,f),local=j.j.bindLocal(f.l.accounts,x.token,{now:()=>f.now()});
+ const v=await local.start({seed:777,difficulty:"standard",loadout:itemLoad("demolition")});
+ // Schedule purchase/refresh from the clock callback after command reads
+ // the prior record but before it commits. No timer/race guess.
+ let once=true;const hook=j.j.resumeLocal(x.accountId,{now:()=>{
+  if(once){once=false;const shop=j.j.bind(f.l.accounts,x.token);a.equal(shop.purchase({rewardId:"snare",quantity:1,catalogVersion:1,total:300}).outcome,"confirmed");shop.view()}
+  return f.now()
+ }});
+ const out=await hook.command(localWire(v,reward(1,{position:asTile(v.run.state.walls[0])})));
+ a(out.accepted);a.equal(out.view.inventory.snare,1);a.equal(out.view.inventory.demolition,undefined);a.equal(out.view.pendingConsumption,1);a.equal(out.view.run.revision,2);
+ a.deepEqual(hook.view().run,out.view.run);a.equal(local.view().inventory.snare,1);a.equal(local.pendingUses().length,1);hook.dispose();local.dispose()
+});
+test("G revoked purchase credential does not block already verified local play",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const j=localJournal(t,f),local=j.j.bindLocal(f.l.accounts,x.token,{now:()=>f.now()});
+ const v=await local.start({seed:777,difficulty:"standard",loadout:itemLoad("demolition")});
+ f.l.accounts.logout(x.token);const shop=j.j.bind(f.l.accounts,x.token);a.throws(()=>shop.setConnected(true),e=>e.code==="SESSION_UNAVAILABLE");
+ const out=await local.command(localWire(v,reward(1,{position:asTile(v.run.state.walls[0])})));
+ a(out.accepted);a.equal(out.view.pendingConsumption,1);a.equal(out.view.inventory.demolition,undefined);local.dispose()
+});

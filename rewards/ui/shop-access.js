@@ -5,7 +5,7 @@ const {DatabaseSync}=require("node:sqlite");
 const {randomUUID}=require("node:crypto");
 const {CATALOG_VERSION,catalog}=require("../../app/rewards.js");
 const {LedgerError,LIMITS}=require("../ledger.js");
-const {createLocalPlay,encodeLocal,decodeLocal}=require("../local-play.js");
+const {createLocalPlay,encodeLocal,decodeLocal,inventoryProjection}=require("../local-play.js");
 const APP=0x4f4d4d50;
 const DDL="CREATE TABLE pending_purchase(account TEXT PRIMARY KEY, op TEXT NOT NULL UNIQUE, reward_id TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 100), version INTEGER NOT NULL, total INTEGER NOT NULL CHECK(total>0)) STRICT;";
 const RUN_DDL="CREATE TABLE pending_ascension(account TEXT PRIMARY KEY, op TEXT NOT NULL UNIQUE, kind TEXT NOT NULL CHECK(kind IN (\'start\',\'command\')), request TEXT NOT NULL CHECK(length(request)<=4096 AND json_valid(request))) STRICT;";
@@ -43,26 +43,39 @@ function openPurchaseJournal(filename){
   else check(localUpdate.run(next.body,next.digest,account,expected).changes===1,"LOCAL_STALE");
   return {digest:next.digest,data};
  }
- function saveLocal(account,expected,data){return tx(()=>writeLocal(account,expected,data))}
- function acceptVerified(c){
-  const account=localAccount(c.accountId);
-  return tx(()=>{
-   check(!c.activeRun&&!runRead.get(account),"LEGACY_RUN_PENDING");
-   const old=readLocal(account),data=old?.data??{version:1,inventory:{},uses:[],sequence:0,run:null};
-   // An unacknowledged use must not be erased or counted twice by a stale or
-   // conflicting ownership refresh. This is a fixture-only conservative gate;
-   // actual acknowledged-use settlement and device allocation are not here.
-   const required={};
-   for(const u of data.uses)required[u.rewardId]=(required[u.rewardId]??0)+1;
-   if(data.run?.active)for(const slot of data.run.state.ascension.run.slots)if(slot&&(catalog[slot.id].kind==="equipment"||slot.remaining>0))required[slot.id]=(required[slot.id]??0)+1;
-   for(const [id,n] of Object.entries(required))check(Number.isSafeInteger(c.available?.[id])&&c.available[id]>=n,"LOCAL_INVENTORY_CONFLICT");
-   writeLocal(account,old?.digest??null,{...data,inventory:c.available});
-  });
+ function requireInventory(data,inventory){
+  const required={};
+  for(const u of data.uses)required[u.rewardId]=(required[u.rewardId]??0)+1;
+  if(data.run?.active)for(const slot of data.run.state.ascension.run.slots)if(slot&&(catalog[slot.id].kind==="equipment"||slot.remaining>0))required[slot.id]=(required[slot.id]??0)+1;
+  for(const [id,n] of Object.entries(required))check(Number.isSafeInteger(inventory?.[id])&&inventory[id]>=n,"LOCAL_INVENTORY_CONFLICT");
  }
+ function saveLocal(account,expected,data,base){
+  return tx(()=>{
+   const latest=readLocal(account);check(latest,"LOCAL_STALE");
+   if(latest.digest===expected)return writeLocal(account,expected,data);
+   // A verified purchase/cache refresh can happen during an async local
+   // engine step. Merge only if the entire prior gameplay and use history
+   // is unchanged. Any competing gameplay writer remains fenced.
+   const eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+   check(base&&latest.data.version===base.version&&latest.data.sequence===base.sequence&&eq(latest.data.run,base.run)&&eq(latest.data.uses,base.uses),"LOCAL_STALE");
+   requireInventory(data,latest.data.inventory);
+   return writeLocal(account,latest.digest,{...data,inventory:latest.data.inventory});
+  })
+ }
+ function mergeVerified(c){
+  const account=localAccount(c.accountId);
+  check(!c.activeRun&&!runRead.get(account),"LEGACY_RUN_PENDING");
+  const old=readLocal(account),data=old?.data??{version:1,inventory:{},uses:[],sequence:0,run:null};
+  // Preserve unsettled uses and reservations; this is NOT settlement.
+  requireInventory(data,c.available);
+  if(old&&JSON.stringify(data.inventory)===JSON.stringify(c.available))return old.data;
+  return writeLocal(account,old?.digest??null,{...data,inventory:c.available}).data;
+ }
+ function acceptVerified(c){return tx(()=>mergeVerified(c))}
  function cacheVerified(accounts,token){acceptVerified(accounts.shopContext(token))}
  function resumeLocal(account,{now=Date.now}={}){
   localAccount(account);check(readLocal(account),"LOCAL_NOT_VERIFIED");
-  return createLocalPlay({read:()=>readLocal(account),commit:(digest,data)=>saveLocal(account,digest,data),now});
+  return createLocalPlay({read:()=>readLocal(account),commit:(digest,data,base)=>saveLocal(account,digest,data,base),now});
  }
  function bindLocal(accounts,token,options){
   const c=accounts.shopContext(token),account=localAccount(c.accountId);
@@ -74,7 +87,15 @@ function openPurchaseJournal(filename){
  function bind(accounts,token){
   check(accounts&&typeof token==="string","SESSION_UNAVAILABLE");
   const ctx=()=>accounts.shopContext(token);
-  function view(){return tx(()=>{const c=ctx();return publicView(c,read.get(c.accountId))})}
+  function view(){return tx(()=>{
+   const c=ctx(),pending=read.get(c.accountId),raw=publicView(c,pending);
+   const saved=localRead.get(c.accountId);
+   if(!saved)return raw;
+   // Until an uncertain purchase is recovered, retain the verified local
+   // inventory instead of granting availability from an ambiguous receipt.
+   const local=pending?decodeLocal(c.accountId,saved):mergeVerified(c);
+   return {...raw,...inventoryProjection(local)};
+  })}
   function settle(retry){
    return tx(()=>{
     const c=ctx(),r=read.get(c.accountId);if(!r)return {outcome:"none"};
@@ -109,7 +130,7 @@ function openPurchaseJournal(filename){
    // Pending transaction committed before any debit; retry retains exact ID.
    return settle(true);
   }
-  return Object.freeze({access:()=>"connected",view,purchase,checkPurchase:()=>settle(false),retryPurchase:()=>settle(true),setConnected(value){check(typeof value==="boolean","SESSION_UNAVAILABLE");return value?settle(true):{outcome:"pending"}}});
+  return Object.freeze({access:()=>"connected",view,purchase,checkPurchase:()=>settle(false),retryPurchase:()=>settle(true),setConnected(value){check(typeof value==="boolean","SESSION_UNAVAILABLE");if(!value)return {outcome:"pending"};const result=settle(true);view();return result}});
  }
  // Trusted synthetic coordinator shares the purchase journal and account
  // association. The UI never receives operation IDs, tokens or account IDs.
