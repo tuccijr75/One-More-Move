@@ -6,8 +6,9 @@ const crypto = require("node:crypto");
 const root = path.resolve(__dirname, "..");
 const source = path.join(root, "app");
 const target = path.join(root, "dist", "web");
-const files = ["index.html", "style.css", "grid.js", "ai.js", "config.js", "generation.js", "movement.js", "progression.js", "state.js", "storage.js", "presentation.js", "game.js", "touch-controls.js"];
+const files = ["index.html", "style.css", "grid.js", "ai.js", "config.js", "generation.js", "movement.js", "progression.js", "state.js", "storage.js", "presentation.js", "game.js", "touch-controls.js", "rewards.js", "reward-entry.js", "reward-entry.css", "rewards/local-play.js", "rewards/ui/ascension.js", "rewards/ui/ascension-view.js", "rewards/ui/ascension.css", "rewards/ui/shop.js", "rewards/ui/shop.css"];
 const assets = path.join(source, "assets");
+const sourcePath = name => path.join(name.startsWith("rewards/") ? root : source, name);
 function list(dir, prefix = "") {
   return fs.readdirSync(dir, { withFileTypes: true }).sort((a,b) => a.name.localeCompare(b.name, "en"))
     .flatMap(entry => {
@@ -23,8 +24,8 @@ const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
 const manifest = {
   schema: 1,
   files: Object.fromEntries(files.map(name => {
-    if (!fs.lstatSync(path.join(source, name)).isFile()) throw new Error("Not a regular source file: " + name);
-    return [name.split(path.sep).join("/"), hash(fs.readFileSync(path.join(source, name)))];
+    if (!fs.lstatSync(sourcePath(name)).isFile()) throw new Error("Not a regular source file: " + name);
+    return [name.split(path.sep).join("/"), hash(fs.readFileSync(sourcePath(name)))];
   }))
 };
 const manifestText = JSON.stringify(manifest, null, 2) + "\n";
@@ -34,7 +35,7 @@ if (!process.argv.includes("--check")) {
   for (const name of files) {
     const dest = path.join(target, name);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.copyFileSync(path.join(source, name), dest);
+    fs.copyFileSync(sourcePath(name), dest);
   }
   fs.writeFileSync(path.join(target, "build-manifest.json"), manifestText);
 }

@@ -106,7 +106,7 @@ const OMMShop=(()=>{
   function render(next){
    s=next;const focused=doc.activeElement,focusKey=focused?.getAttribute?.("data-shop-focus");
    section.setAttribute("aria-busy",String(s.busy));balance.textContent=s.balance===null?"—":fmt(s.balance)+" MC";
-   status.textContent=s.busy?"Working…":s.status==="connected"?"Ascension rewards · Earned Move Credits only":s.status==="held"?"Reward access restricted":s.status==="disconnected"?"Connect through account settings.":s.status==="reauthentication_required"?"Renew your session in account settings.":"Shop unavailable. Refresh to reconnect.";
+   status.textContent=s.busy?"Working…":s.status==="connected"?"Ascension rewards · Earned Move Credits only":s.status==="held"?"Reward access restricted":s.status==="disconnected"?"Reward account not connected.":s.status==="reauthentication_required"?"Renew your session in account settings.":"Shop unavailable. Refresh to reconnect.";
    notice.textContent=notices[s.notice]||"";refresh.disabled=s.busy||s.status==="disconnected"||s.status==="held";
    for(const [id,b] of tabs){b.setAttribute("aria-pressed",String(tab===id));b.disabled=s.busy}
    list.replaceChildren();confirm.replaceChildren();pending.replaceChildren();draft.replaceChildren();confirm.hidden=!s.quote;pending.hidden=!s.pending;draft.hidden=s.status!=="connected"||tab!=="inventory";

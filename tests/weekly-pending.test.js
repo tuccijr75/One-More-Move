@@ -2,7 +2,7 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const path=require('node:path'),os=require('node:os'),{pathToFileURL}=require('node:url'),crypto=require('node:crypto');
 const root=path.resolve(__dirname,'..'),source=fs.readFileSync(path.join(root,'main.js'),'utf8');
-const buildFingerprint=(()=>{const h=crypto.createHash('sha256');for(const n of ['index.html','grid.js','ai.js','config.js','generation.js','movement.js','progression.js','state.js','storage.js','presentation.js','game.js','touch-controls.js','desktop-weekly.js'].map(n=>'app/'+n).concat('main.js')){h.update(n+'\0');h.update(fs.readFileSync(path.join(root,n)));h.update('\0');}return h.digest('hex');})();
+const buildFingerprint=(()=>{const h=crypto.createHash('sha256');for(const n of ['index.html','grid.js','ai.js','config.js','generation.js','movement.js','progression.js','state.js','storage.js','presentation.js','game.js','touch-controls.js','desktop-weekly.js','rewards.js','reward-entry.js','reward-entry.css'].map(n=>'app/'+n).concat('rewards/local-play.js','rewards/ui/ascension.js','rewards/ui/ascension-view.js','rewards/ui/ascension.css','rewards/ui/shop.js','rewards/ui/shop.css','main.js')){h.update(n+'\0');h.update(fs.readFileSync(path.join(root,n)));h.update('\0');}return h.digest('hex');})();
 const frame={senderFrame:{parent:null,url:pathToFileURL(path.join(root,'app/index.html')).href}};
 const challenge={id:'OMM-W001',seed:20261204,difficulty:'standard',kind:'endurance',targetStage:null,closesAt:200000};
 const runId='1'.repeat(32),attempt='synthetic-attempt-envelope',token='2'.repeat(64),replacement='3'.repeat(64);
@@ -33,7 +33,11 @@ function fixture(t){
    }
    throw Error('unexpected route');
   };
-  vm.runInNewContext(source,{require:n=>n==='electron'?electron:n==='node:fs'?disk:require(n),__dirname:root,process:{platform:'win32',env:{OMM_WEEKLY_TEST_PORT:controls.port}},console,URL,Buffer,fetch:mockFetch,AbortSignal});
+  const asyncDisk={...require('node:fs/promises'),readFile:async(file,...args)=>{
+   const bytes=await require('node:fs/promises').readFile(file,...args);
+   return controls.driftAsset&&file===path.join(root,controls.driftAsset)?Buffer.concat([bytes,Buffer.from('\n')]):bytes;
+ }};
+ vm.runInNewContext(source,{require:n=>n==='electron'?electron:n==='node:fs'?disk:n==='node:fs/promises'?asyncDisk:require(n),__dirname:root,process:{platform:'win32',env:{OMM_WEEKLY_TEST_PORT:controls.port}},console,URL,Buffer,fetch:mockFetch,AbortSignal});
   return (name,...args)=>handlers.get('omm:weekly-'+name)(frame,...args);
  };
  return {dir,controls,boot,file:path.join(dir,'weekly-pending.bin')};
@@ -92,4 +96,13 @@ test('no legacy fallback or wrong-build ranked start; saved recovery independent
  assert.equal(f.controls.requests.filter(r=>r.route==='/v2/weekly-attempt').length,0);
  assert((await call('start')).challenge);await call('save',proof);const bytes=fs.readFileSync(f.file);f.controls.legacy=true;
  assert.equal((await f.boot()('pending')).pending.turns,4);assert.deepEqual(fs.readFileSync(f.file),bytes);
+});
+
+test('ranked fingerprint includes newly mounted reward assets without enabling a new build',async t=>{
+ const f=fixture(t),call=f.boot();await call('link','a'.repeat(32));
+ for(const asset of ['app/rewards.js','app/reward-entry.js','app/reward-entry.css','rewards/local-play.js','rewards/ui/ascension.js','rewards/ui/ascension-view.js','rewards/ui/ascension.css','rewards/ui/shop.js','rewards/ui/shop.css']){
+  f.controls.driftAsset=asset;const restart=f.boot();assert.equal((await restart('challenge')).rankedEntry,false,asset);assert.equal((await restart('start')).challenge,undefined,asset);
+ }
+ assert.equal(f.controls.requests.filter(r=>r.route==='/v2/weekly-attempt').length,0);
+ f.controls.driftAsset=null;assert((await f.boot()('start')).challenge);
 });

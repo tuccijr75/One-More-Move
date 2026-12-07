@@ -255,6 +255,7 @@ window.addEventListener("DOMContentLoaded", () => {
   play.addEventListener("click", async () => {
     if (!rankedReady||!recoveryReady||starting||sending||saving||blocked||pending||unsaved) return;
     starting = true;
+    launcher.dataset.ommStarting = "true";
     play.disabled = true;
     try {
       const result = await ipcRenderer.invoke("omm:weekly-start");
@@ -274,6 +275,7 @@ window.addEventListener("DOMContentLoaded", () => {
       showSubmissionStatus("Weekly Challenge is unavailable. Try again shortly.");
     } finally {
       starting = false;
+      delete launcher.dataset.ommStarting;
       syncStart();
     }
   });

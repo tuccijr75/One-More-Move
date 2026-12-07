@@ -26,7 +26,11 @@ async function discordAction(action, ...extra) {
 const buildInputs = [
   "index.html", "grid.js", "ai.js", "config.js", "generation.js", "movement.js", "progression.js",
   "state.js", "storage.js", "presentation.js", "game.js", "touch-controls.js", "desktop-weekly.js",
-].map(name => "app/" + name).concat("main.js");
+  "rewards.js", "reward-entry.js", "reward-entry.css",
+].map(name => "app/" + name).concat(
+  "rewards/local-play.js", "rewards/ui/ascension.js", "rewards/ui/ascension-view.js",
+  "rewards/ui/ascension.css", "rewards/ui/shop.js", "rewards/ui/shop.css", "main.js"
+);
 let linkedToken;
 let activeWeekly;
 let activeAttempt;

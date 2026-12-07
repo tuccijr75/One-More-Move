@@ -8,6 +8,7 @@
     <meta name="format-detection" content="telephone=no" />
     <title>One More Move</title>
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="reward-entry.css" />
     <link rel="apple-touch-icon" href="assets/icon.png" />
   </head>
   <body>
@@ -56,14 +57,17 @@
       </nav>
       <section class="touch-special" aria-label="Available focus abilities"></section>
 
-      <nav class="touch-actions" aria-label="Game actions">
+      <nav class="touch-actions omm-reward-actions" aria-label="Game actions">
         <button type="button" data-command="restart">Restart</button>
         <button type="button" data-command="new">New</button>
         <button type="button" data-command="daily">Daily</button>
         <button type="button" data-command="manual">Seed</button>
         <button type="button" data-command="difficulty-next">Difficulty</button>
         <button type="button" data-command="settings">Settings</button>
+        <button type="button" id="omm-open-ascension" disabled>Ascension</button>
+        <button type="button" id="omm-open-rewards" aria-haspopup="dialog" disabled>Reward Store</button>
       </nav>
+      <p id="omm-reward-status" role="status" hidden></p>
 
       <section class="tips" aria-label="Keyboard controls">
         <div><strong>Move</strong><span>WASD / Arrows</span></div>
@@ -141,6 +145,7 @@
       </div>
     </section>
 
+    <div id="omm-reward-host" hidden></div>
     <script src="grid.js"></script>
     <script src="ai.js"></script>
     <script src="config.js"></script>
@@ -152,5 +157,7 @@
     <script src="presentation.js"></script>
     <script src="game.js"></script>
     <script src="touch-controls.js"></script>
+    <script src="rewards.js"></script>
+    <script src="reward-entry.js"></script>
   </body>
 </html>
