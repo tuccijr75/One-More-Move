@@ -395,3 +395,13 @@ test("E3 unavailable or malformed inventory does not fabricate balance or enable
  a.equal(await ui.setAccess(bad),false);a.equal(ui.getState().status,"unavailable");a.equal(ui.getState().inventory,null);a.equal(await ui.start(777),false);
  await ui.setAccess(null);a.equal(ui.getState().status,"disconnected");a.equal(ui.getState().inventory,null);ui.dispose();
 });
+
+test("E3 store purchase during active run changes ownership but not the run or loadout",async t=>{
+ const f=setup(t),x=link(f);equip(f,x,["demolition"]);const s=localJournal(t,f),ui=UI.createAscension({now:()=>f.now()-BASE});t.after(()=>ui.dispose());
+ await ui.setAccess(bindUI(f,s.j,x));a(ui.select(null,["demolition"]));a(await ui.start(777));
+ const r=f.l.ascension.discover(x.token).run,shop=s.j.bind(f.l.accounts,x.token),before=shop.view();
+ a.equal(shop.purchase({rewardId:"snare",quantity:1,catalogVersion:1,total:300}).outcome,"confirmed");
+ const after=shop.view();a.equal(after.balance,before.balance-300);a.equal(after.available.snare,1);
+ a.deepEqual(f.l.ascension.discover(x.token).run,r);a.deepEqual(ui.getState().run.slots,r.slots);
+ a.equal(ui.select(null,["snare"]),false);
+});

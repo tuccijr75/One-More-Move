@@ -28,3 +28,10 @@
 .omm-shop label{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;margin:.35rem 0}
 .omm-shop input{width:6rem}
 .omm-shop [hidden]{display:none}
+
+/* Native modal stays within the game; the underlying board remains mounted. */
+.omm-shop-dialog{box-sizing:border-box;width:min(760px,calc(100% - 24px));max-width:none;max-height:calc(100% - 24px);padding:0;overflow:auto;overscroll-behavior:contain;color:var(--text);background:var(--bg);border:1px solid var(--border-strong);box-shadow:0 12px 48px rgba(0,0,0,.65);font-family:var(--font)}
+.omm-shop-dialog::backdrop{background:rgba(0,0,0,.72)}
+.omm-shop-dialog-bar{position:sticky;top:0;z-index:1;display:flex;justify-content:flex-end;padding:8px;background:var(--panel);border-bottom:1px solid var(--border)}
+.omm-shop-dialog-bar button{min-height:44px}
+.omm-shop-dialog .omm-shop{padding:12px}

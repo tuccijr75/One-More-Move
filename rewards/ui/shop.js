@@ -143,6 +143,34 @@ const OMMShop=(()=>{
   }
   const unsub=controller.subscribe(render);return ()=>{unsub();root.replaceChildren()};
  }
- return Object.freeze({createShop,mountShop});
+ // A single host-owned dialog reuses the existing shop controller and UI.
+ // The caller owns its session lifetime; closing never cancels a committed
+ // purchase or clears a durable pending receipt.
+ function mountOverlay(root,controller,{onClose=()=>{}}={}){
+  const doc=root.ownerDocument,dialog=doc.createElement("dialog"),bar=doc.createElement("header"),close=doc.createElement("button"),body=doc.createElement("div");
+  dialog.className="omm-shop-dialog";dialog.setAttribute("aria-label","Reward Store");
+  bar.className="omm-shop-dialog-bar";close.type="button";close.textContent="Return to game";close.setAttribute("autofocus","");
+  bar.append(close);dialog.append(bar,body);root.append(dialog);
+  const unmount=mountShop(body,controller);let disposed=false,opener=null;
+  function dismiss(){if(dialog.open)dialog.close()}
+  close.addEventListener("click",dismiss);
+  dialog.addEventListener("cancel",e=>{e.preventDefault();dismiss()});
+  dialog.addEventListener("keydown",e=>{e.stopPropagation();if(e.key==="Escape"){e.preventDefault();dismiss()}});
+  dialog.addEventListener("keyup",e=>e.stopPropagation());
+  dialog.addEventListener("close",()=>{
+   if(disposed||dialog.open)return;
+   controller.cancel(); // Only an unsubmitted quote; pending work is retained.
+   if(opener?.isConnected)opener.focus();
+   onClose();
+  });
+  return Object.freeze({open(trigger){
+   if(disposed||dialog.open)return false;
+   opener=trigger??doc.activeElement;dialog.showModal();close.focus();
+   void controller.refresh();return true;
+  },close:dismiss,isOpen:()=>dialog.open,dispose(){
+   if(disposed)return;disposed=true;dismiss();unmount();dialog.remove();opener=null;
+  }});
+ }
+ return Object.freeze({createShop,mountShop,mountOverlay});
 })();
 if(typeof module!=="undefined"&&module.exports)module.exports=OMMShop;

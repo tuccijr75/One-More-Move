@@ -2,7 +2,7 @@
 // Uses the existing canonical Canvas renderer. Isolated host owns canonical
 // IDs; do not mount alongside an active Classic/ranked board.
 const OMMAscensionView=(()=>{
- function mount(root,controller,{seed=()=>crypto.getRandomValues(new Uint32Array(1))[0]}={}){
+ function mount(root,controller,{seed=()=>crypto.getRandomValues(new Uint32Array(1))[0],shop=null}={}){
   if(!root||document.getElementById("game")||document.getElementById("hud"))throw Error("Board already mounted");
   const {catalog}=OMMRewards;
   const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
@@ -15,6 +15,14 @@ const OMMAscensionView=(()=>{
   const stats=el("div","hud-stats");
   for(const [label,id] of [["Turns","turns"],["Stage","stage"],["Focus","focus"]]){const box=el("div","hud-stat"),strong=el("strong","","—");strong.id=id;box.append(el("span","",label),strong);stats.append(box)}
   const best=el("span","hidden","");best.id="best";header.append(brand,meta,stats,best);section.append(header);
+  // Optional shared store controller supplied by the host. Opening does
+  // not replace the board, abandon the run or change its loadout.
+  let storeOverlay=null;
+  if(shop){
+   storeOverlay=OMMShop.mountOverlay(root,shop,{onClose(){const s=controller.getState();if(!s.run?.active&&!s.busy)void controller.refresh()}});
+   const openStore=btn("Reward Store","store",()=>storeOverlay.open(openStore));
+   openStore.setAttribute("aria-haspopup","dialog");section.append(openStore);
+  }
   const prepare=el("section","omm-asc-panel"),play=el("section","omm-asc-play"),terminal=el("section","omm-asc-panel"),notice=el("p","omm-asc-notice");notice.setAttribute("role","status");
   const canvas=el("canvas","omm-asc-board");canvas.id="game";canvas.width=canvas.height=600;canvas.tabIndex=0;canvas.dataset.ascFocus="board";canvas.setAttribute("role","application");canvas.setAttribute("aria-label","Ascension board; arrows or WASD to move; select reward then arrows and Enter to target; Escape cancels");
   const rewards=el("section","omm-asc-panel"),target=el("div","omm-asc-target"),controls=el("div","omm-asc-controls"),focus=el("div","omm-asc-controls"),actions=el("div","omm-asc-controls");
@@ -104,18 +112,19 @@ const OMMAscensionView=(()=>{
    if(s.abandon&&!wasAbandon)actions.querySelector('[data-asc-focus="keep"]')?.focus();
    wasAbandon=s.abandon;lastTargetSlot=s.target?.slot??null;
   }
-  canvas.addEventListener("click",e=>{const r=canvas.getBoundingClientRect(),p={x:Math.floor((e.clientX-r.left)*10/r.width),y:Math.floor((e.clientY-r.top)*10/r.height)};controller.point(p)});
+  canvas.addEventListener("click",e=>{if(storeOverlay?.isOpen())return;const r=canvas.getBoundingClientRect(),p={x:Math.floor((e.clientX-r.left)*10/r.width),y:Math.floor((e.clientY-r.top)*10/r.height)};controller.point(p)});
   const keys={arrowleft:[-1,0],arrowup:[0,-1],arrowdown:[0,1],arrowright:[1,0],a:[-1,0],w:[0,-1],s:[0,1],d:[1,0],q:[-1,-1],e:[1,-1],z:[-1,1],c:[1,1]};
   canvas.addEventListener("keydown",e=>{
+   if(storeOverlay?.isOpen())return;
    const key=e.key.toLowerCase(),s=controller.getState(),delta=keys[key];
    if(key==="escape"){e.preventDefault();controller.cancel();return}
    if(s.target){if(delta&&cursor){e.preventDefault();const points=s.target.options.map(position).filter(Boolean),i=points.findIndex(p=>p.x===cursor.x&&p.y===cursor.y);if(points.length){cursor=points[(i+(delta[0]+delta[1]>0?1:points.length-1))%points.length];canvas.setAttribute("aria-label","Target column "+(cursor.x+1)+", row "+(cursor.y+1)+". Enter to select.");draw()}}else if(key==="enter"&&cursor){e.preventDefault();controller.point(cursor)}return}
    if(delta){e.preventDefault();if(!e.repeat)move(...delta)}
    else if(["v","b","f"," "].includes(key)){e.preventDefault();if(!e.repeat)ability(({v:"wall",b:"freeze",f:"phase"," ":"time-start"})[key])}
   });
-  canvas.addEventListener("keyup",e=>{if(e.key===" "&&controller.getState().run?.state.holdSpace){e.preventDefault();ability("time-end")}});
+  canvas.addEventListener("keyup",e=>{if(!storeOverlay?.isOpen()&&e.key===" "&&controller.getState().run?.state.holdSpace){e.preventDefault();ability("time-end")}});
   const unsub=controller.subscribe(render),timer=setInterval(updateClock,250);
-  return Object.freeze({dispose(){unmounted=true;clearInterval(timer);unsub();section.remove()}});
+  return Object.freeze({dispose(){unmounted=true;clearInterval(timer);unsub();storeOverlay?.dispose();section.remove()}});
  }
  return Object.freeze({mount});
 })();
