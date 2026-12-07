@@ -22,7 +22,7 @@ function awardReference(scope,slot,subject){
  need(match(scope,ID)&&int(slot,1,5200)&&match(subject,SUBJECT),"AWARD_REFERENCE");
  return "fixture-award-"+digest(JSON.stringify(["weekly-award-v1",scope,slot,subject]));
 }
-function createFixtureVerifier(config){
+function createFixtureVerifier(config,{joint=false}={}){
  need(exact(config,["issuer","audience","scope","keyId","publicKey"]),"CONFIG");
  const {issuer,audience,scope,keyId,publicKey}=config;
  need([issuer,audience,scope,keyId].every(x=>match(x,ID))&&publicKey instanceof KeyObject&&publicKey.type==="public"&&publicKey.asymmetricKeyType==="ed25519","CONFIG");
@@ -43,9 +43,10 @@ function createFixtureVerifier(config){
   // expected originates from the trusted fixture challenge lookup, NOT the
   // signed assertion itself or unvalidated request parameters.
   need(exact(expected,["challenge","browserProofHash","expiresAt"])&&match(expected.challenge,ID)&&match(expected.browserProofHash,HASH)&&int(expected.expiresAt,now+1,Number.MAX_SAFE_INTEGER),"CHALLENGE");
-  const a=authenticate(envelope,PURPOSE_LINK,now,["challenge","browserProofHash","subject"]);
+  const a=authenticate(envelope,PURPOSE_LINK,now,["challenge","browserProofHash","subject",...(joint?["generation","parentExpiresAt"]:[])]);
   need(a.challenge===expected.challenge&&a.browserProofHash===expected.browserProofHash&&a.expiresAt<=expected.expiresAt&&match(a.subject,SUBJECT),"LINK_BINDING");
-  return deepFreeze({kind:"link",scope,subject:a.subject,eventId:a.eventId,challenge:a.challenge,expiresAt:a.expiresAt,digest:digest(envelope.body)});
+  if(joint)need(int(a.generation,0,Number.MAX_SAFE_INTEGER)&&int(a.parentExpiresAt,now+1,Math.min(Number.MAX_SAFE_INTEGER,a.issuedAt+90*86400000))&&a.expiresAt<=a.parentExpiresAt,"LINK_AUTHORITY");
+  return deepFreeze({kind:"link",scope,subject:a.subject,eventId:a.eventId,challenge:a.challenge,expiresAt:a.expiresAt,digest:digest(envelope.body),...(joint?{generation:a.generation,parentExpiresAt:a.parentExpiresAt}:{})});
  }
  function verifyFinal(envelope,expected,now){
   // A separate trusted fresh source attestation is required. These booleans
@@ -69,7 +70,19 @@ function createFixtureVerifier(config){
   const manifestDigest=digest(JSON.stringify([1,scope,a.slot,a.revision,a.sequence,a.sourceDigest,a.publicationEvent,a.rowCount,a.rows]));
   return deepFreeze({kind:"final",scope,eventId:a.eventId,slot:a.slot,revision:a.revision,sequence:a.sequence,sourceDigest:a.sourceDigest,publicationEvent:a.publicationEvent,rowCount:a.rowCount,eligible:subjects.size,held:a.rowCount-subjects.size,rows:a.rows,manifestDigest,assertionDigest:digest(envelope.body)});
  }
- return Object.freeze({verifyLink,verifyFinal});
+ function verifyLifecycle(envelope,now){
+  need(joint,"ASSERTION_SCOPE");
+  const a=authenticate(envelope,"account_lifecycle",now,["subject","generation","disposition","effectiveAt"]);
+  need(match(a.subject,SUBJECT)&&int(a.generation,0,Number.MAX_SAFE_INTEGER)&&["revoked","held","erasing","erased","active"].includes(a.disposition)&&int(a.effectiveAt,1,a.issuedAt),"LIFECYCLE_SHAPE");
+  return deepFreeze({subject:a.subject,generation:a.generation,disposition:a.disposition,effectiveAt:a.effectiveAt,eventId:a.eventId,eventDigest:digest(JSON.stringify(["omm-lifecycle-v1","fixture",scope,a.subject,a.generation,a.disposition,a.effectiveAt])),assertionDigest:digest(envelope.body)});
+ }
+ function verifyCurrent(envelope,now){
+  need(joint,"ASSERTION_SCOPE");
+  const a=authenticate(envelope,"account_current",now,["subject","generation","disposition","parentExpiresAt","observedAt"]);
+  need(match(a.subject,SUBJECT)&&int(a.generation,0,Number.MAX_SAFE_INTEGER)&&a.disposition==="active"&&int(a.observedAt,1,a.issuedAt)&&now-a.observedAt<=60000&&int(a.parentExpiresAt,now+1,Math.min(Number.MAX_SAFE_INTEGER,a.observedAt+90*86400000))&&a.expiresAt<=a.parentExpiresAt,"ACCOUNT_CURRENT");
+  return deepFreeze({subject:a.subject,generation:a.generation,parentExpiresAt:a.parentExpiresAt,observedAt:a.observedAt,eventId:a.eventId,digest:digest(envelope.body)});
+ }
+ return Object.freeze(joint?{verifyLink,verifyFinal,verifyLifecycle,verifyCurrent}:{verifyLink,verifyFinal});
 }
 // Synchronous fixture-only admission. Not a durable store and not proof of
 // production crash/concurrency behavior; no grant or account side effects.
@@ -90,4 +103,16 @@ function createFixtureAdmission(verifier){
  }
  return Object.freeze({link,final});
 }
-module.exports=Object.freeze({createFixtureVerifier,createFixtureAdmission,awardReference,AssertionError});
+// New fixture scope only. The stable hash is not authentication.
+function stableFixtureSubject(scope,anchor){
+ need(scope==="fixture-omm-joint-v1"&&match(anchor,/^[a-f0-9]{32}$/),"SUBJECT_SCOPE");
+ return "fixture-sub-"+digest(JSON.stringify(["omm-rwd-subject-v1","fixture",scope,anchor]));
+}
+function createJointFixtureVerifier(config){
+ need(exact(config,["onb","competition"]),"CONFIG");
+ const {onb,competition}=config;
+ const a=createFixtureVerifier(onb,{joint:true}),b=createFixtureVerifier(competition);
+ need(onb.scope==="fixture-omm-joint-v1"&&competition.scope===onb.scope&&onb.audience===competition.audience&&onb.issuer!==competition.issuer&&onb.keyId!==competition.keyId&&!onb.publicKey.equals(competition.publicKey),"CONFIG");
+ return Object.freeze({verifyLink:a.verifyLink,verifyLifecycle:a.verifyLifecycle,verifyCurrent:a.verifyCurrent,verifyFinal:b.verifyFinal});
+}
+module.exports=Object.freeze({createFixtureVerifier,createFixtureAdmission,createJointFixtureVerifier,stableFixtureSubject,awardReference,AssertionError});

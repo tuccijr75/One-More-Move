@@ -3,7 +3,7 @@
 // RWD-007B: trusted, offline fixture adapter only. Not an HTTP/session-cookie API.
 // No real identity, external key, production database, or client grant authority.
 const {randomBytes,createHash}=require("node:crypto");
-const {createFixtureVerifier}=require("./assertions.js");
+const {createFixtureVerifier,createJointFixtureVerifier}=require("./assertions.js");
 const HASH=/^[a-f0-9]{64}$/,CHALLENGE=/^fixture-link-[a-f0-9]{32}$/;
 const LINK_MS=600000,IDLE_MS=86400000,ABS_MS=30*86400000;
 const ACCOUNT_DDL=`
@@ -47,6 +47,27 @@ BEGIN SELECT RAISE(ABORT,'append-only'); END;
 CREATE TRIGGER reward_link_no_delete BEFORE DELETE ON reward_link_event
 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 `;
+// Fresh isolated v6 fixture only. No legacy identity migration or erasure.
+const JOINT_DDL=`
+ALTER TABLE reward_account ADD COLUMN admitted_at INTEGER CHECK(admitted_at IS NULL OR admitted_at>=created);
+ALTER TABLE reward_account ADD COLUMN auth_generation INTEGER NOT NULL DEFAULT 0 CHECK(auth_generation>=0);
+ALTER TABLE reward_account ADD COLUMN disposition TEXT NOT NULL DEFAULT 'active' CHECK(disposition IN ('active','revoked','held','erasing','erased'));
+ALTER TABLE reward_session ADD COLUMN auth_generation INTEGER NOT NULL DEFAULT 0 CHECK(auth_generation>=0);
+ALTER TABLE reward_session ADD COLUMN parent_expires_at INTEGER CHECK(parent_expires_at IS NULL OR parent_expires_at>=expires);
+CREATE TABLE reward_lifecycle_event (
+ event_id TEXT PRIMARY KEY,
+ account TEXT NOT NULL REFERENCES reward_account(id),
+ generation INTEGER NOT NULL CHECK(generation>=0),
+ disposition TEXT NOT NULL CHECK(disposition IN ('active','revoked','held','erasing','erased')),
+ effective_at INTEGER NOT NULL,
+ event_digest TEXT NOT NULL CHECK(length(event_digest)=64),
+ assertion_digest TEXT NOT NULL CHECK(length(assertion_digest)=64),
+ committed_at INTEGER NOT NULL CHECK(committed_at>=effective_at)
+) STRICT;
+CREATE INDEX reward_lifecycle_generation ON reward_lifecycle_event(account,generation);
+CREATE TRIGGER reward_lifecycle_no_update BEFORE UPDATE ON reward_lifecycle_event BEGIN SELECT RAISE(ABORT,'append-only'); END;
+CREATE TRIGGER reward_lifecycle_no_delete BEFORE DELETE ON reward_lifecycle_event BEGIN SELECT RAISE(ABORT,'append-only'); END;
+`;
 const hash=x=>createHash("sha256").update(x,"utf8").digest("hex");
 const rand=n=>randomBytes(n).toString("hex");
 const valid=(s,r)=>typeof s==="string"&&r.test(s);
@@ -55,7 +76,12 @@ function issuerContract(config) {
  const seal=hash(JSON.stringify([1,config.issuer,config.audience,config.scope,config.keyId,config.publicKey.export({type:"spki",format:"der"}).toString("hex")]));
  return {verifier,seal};
 }
-function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements=false,fixtureSettlement=false}) {
+function jointIssuerContract(config){
+ const verifier=createJointFixtureVerifier(config);
+ const tuple=c=>[c.issuer,c.audience,c.scope,c.keyId,c.publicKey.export({type:"spki",format:"der"}).toString("hex")];
+ return {verifier,seal:hash(JSON.stringify(["joint-fixture-v1",tuple(config.onb),tuple(config.competition)]))};
+}
+function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements=false,fixtureSettlement=false,joint=false,observeAccount=null}) {
  const need=requireThat;
  const one=(q,...v)=>db.prepare(q).get(...v);
  const run=(q,...v)=>db.prepare(q).run(...v);
@@ -63,7 +89,7 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
  // Bounds are test defaults, not approved production retention/session policy.
  function time(){
   // A connection opened before a schema upgrade must not bypass new guards.
-  need(one("PRAGMA user_version").user_version===(fixtureSettlement?5:fixtureEntitlements?4:3),"AUTH_SCHEMA_CHANGED");
+  need(one("PRAGMA user_version").user_version===(joint?6:fixtureSettlement?5:fixtureEntitlements?4:3),"AUTH_SCHEMA_CHANGED");
   const now=clock();
   need(Number.isSafeInteger(now)&&now>0&&now<=Number.MAX_SAFE_INTEGER-ABS_MS,"AUTH_CLOCK");
   const floor=one("SELECT clock_floor FROM reward_auth_config WHERE singleton=1");
@@ -81,14 +107,35 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
    return {challenge,browserProof,browserProofHash:hash(browserProof),expiresAt};
   });
  }
- function session(account,now,absolute=now+ABS_MS){
+ function session(account,now,absolute=now+ABS_MS,generation=0,parent=null){
   need(one("SELECT count(*) n FROM reward_session").n<20000,"FIXTURE_CAPACITY");
   const token=rand(32);
-  run("INSERT INTO reward_session(hash,account,issued,last_seen,expires) VALUES(?,?,?,?,?)",hash(token),account,now,now,absolute);
+  if(joint)run("INSERT INTO reward_session(hash,account,issued,last_seen,expires,auth_generation,parent_expires_at) VALUES(?,?,?,?,?,?,?)",hash(token),account,now,now,absolute,generation,parent);
+  else run("INSERT INTO reward_session(hash,account,issued,last_seen,expires) VALUES(?,?,?,?,?)",hash(token),account,now,now,absolute);
   return {accountId:account,token,expiresAt:absolute,idleMs:IDLE_MS};
+ }
+ // Trusted synchronous synthetic source, invoked outside SQLite writer lock.
+ // paidEligible is a fixture qualification input, NOT production proof.
+ function observe(subject){
+  const value=observeAccount(subject);
+  need(exact(value,["envelope","paidEligible"])&&value.paidEligible===true,"PAID_ACCESS_UNAVAILABLE");
+  return value.envelope
+ }
+ function checkCurrent(envelope,now,subject,generation,parent){
+  const c=issuer.verifier.verifyCurrent(envelope,now);
+  need(c.subject===subject&&c.generation===generation&&c.parentExpiresAt===parent,"AUTHORITY_DRIFT");
+  need(!one("SELECT 1 FROM reward_link_event WHERE event_id=? UNION ALL SELECT 1 FROM reward_lifecycle_event WHERE event_id=? LIMIT 1",c.eventId,c.eventId),"EVENT_CONFLICT");
+  return c
  }
  function completeLink(input){
   need(exact(input,["challenge","browserProof","envelope"])&&valid(input.challenge,CHALLENGE)&&valid(input.browserProof,HASH),"LINK_REQUEST");
+  let authority=null;
+  if(joint){
+   const saved=one("SELECT * FROM reward_challenge WHERE hash=?",hash(input.challenge)),now=clock();
+   need(saved&&saved.consumed===null&&saved.expires>now&&saved.proof_hash===hash(input.browserProof),"CHALLENGE_UNAVAILABLE");
+   const proof=issuer.verifier.verifyLink(input.envelope,{challenge:input.challenge,browserProofHash:saved.proof_hash,expiresAt:saved.expires},now);
+   authority=observe(proof.subject)
+  }
   return tx(true,()=>{
    const now=time(),ch=hash(input.challenge);
    const saved=one("SELECT * FROM reward_challenge WHERE hash=?",ch);
@@ -96,29 +143,60 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
    const verified=issuer.verifier.verifyLink(input.envelope,{challenge:input.challenge,browserProofHash:saved.proof_hash,expiresAt:saved.expires},now);
    need(!one("SELECT 1 FROM reward_link_event WHERE event_id=?",verified.eventId),"LINK_REPLAY");
    if(fixtureEntitlements)need(!one("SELECT 1 FROM reward_final_event WHERE event_id=?",verified.eventId),"EVENT_CONFLICT");
+   if(joint){
+    const c=checkCurrent(authority,now,verified.subject,verified.generation,verified.parentExpiresAt);
+    need(c.eventId!==verified.eventId&&!one("SELECT 1 FROM reward_lifecycle_event WHERE event_id=?",verified.eventId),"EVENT_CONFLICT")
+   }
    let a=one("SELECT * FROM reward_account WHERE subject=?",verified.subject);
    if(!a){
     const id="test-"+rand(16);
     need(!one("SELECT 1 FROM reward_journal WHERE account=? UNION ALL SELECT 1 FROM reward_run_event WHERE account=? LIMIT 1",id,id),"ACCOUNT_COLLISION");
-    run("INSERT INTO reward_account(id,subject,created) VALUES(?,?,?)",id,verified.subject,now);
+    if(joint)run("INSERT INTO reward_account(id,subject,created,auth_generation) VALUES(?,?,?,?)",id,verified.subject,now,verified.generation);
+    else run("INSERT INTO reward_account(id,subject,created) VALUES(?,?,?)",id,verified.subject,now);
     a=one("SELECT * FROM reward_account WHERE id=?",id);
    }
    need(a&&!a.held&&saved.created>a.revoked_at,"ACCOUNT_UNAVAILABLE");
+   if(joint)need(a.disposition==="active"&&a.auth_generation===verified.generation,"ACCOUNT_GENERATION");
    need(run("UPDATE reward_challenge SET consumed=? WHERE hash=? AND consumed IS NULL",now,ch).changes===1,"LINK_REPLAY");
    run("INSERT INTO reward_link_event VALUES(?,?,?,?,?)",verified.eventId,verified.digest,ch,a.id,now);
    // No stored plaintext token; on a lost response, a fresh signed link
    // recovers the same account instead of replaying a credential.
+   if(joint){
+    run("UPDATE reward_account SET admitted_at=coalesce(admitted_at,?) WHERE id=?",now,a.id);
+    const issued=session(a.id,now,Math.min(now+ABS_MS,verified.parentExpiresAt),verified.generation,verified.parentExpiresAt);
+    // Check again just before the outer commit. An expired observation
+    // cannot leave behind a consumed challenge or an issued credential.
+    const done=time();
+    issuer.verifier.verifyLink(input.envelope,{challenge:input.challenge,browserProofHash:saved.proof_hash,expiresAt:saved.expires},done);
+    checkCurrent(authority,done,verified.subject,verified.generation,verified.parentExpiresAt);
+    need(done<issued.expiresAt,"SESSION_UNAVAILABLE");return issued
+   }
    return session(a.id,now);
   });
  }
  function authenticated(token,fn){
   need(valid(token,HASH),"SESSION_UNAVAILABLE");
+  let authority=null;
+  if(joint){
+   const saved=one("SELECT s.*,a.subject,a.admitted_at,a.auth_generation AS current_generation,a.disposition,a.held,a.revoked_at FROM reward_session s JOIN reward_account a ON a.id=s.account WHERE s.hash=?",hash(token)),now=clock();
+   need(saved&&saved.admitted_at!==null&&saved.disposition==="active"&&!saved.held&&saved.auth_generation===saved.current_generation&&saved.revoked===null&&saved.issued>saved.revoked_at&&now<saved.expires&&now<saved.parent_expires_at&&now-saved.last_seen<IDLE_MS,"SESSION_UNAVAILABLE");
+   authority=observe(saved.subject)
+  }
   return tx(true,()=>{
    const now=time(),h=hash(token);
-   const s=one("SELECT s.*,a.held,a.revoked_at FROM reward_session s JOIN reward_account a ON a.id=s.account WHERE s.hash=?",h);
+   const s=one(joint?"SELECT s.*,a.held,a.revoked_at,a.subject,a.admitted_at,a.auth_generation AS current_generation,a.disposition FROM reward_session s JOIN reward_account a ON a.id=s.account WHERE s.hash=?":"SELECT s.*,a.held,a.revoked_at FROM reward_session s JOIN reward_account a ON a.id=s.account WHERE s.hash=?",h);
    need(s&&!s.held&&s.revoked===null&&s.issued>s.revoked_at&&now<s.expires&&now-s.last_seen<IDLE_MS,"SESSION_UNAVAILABLE");
+   if(joint){
+    need(s.admitted_at!==null&&s.disposition==="active"&&s.auth_generation===s.current_generation&&now<s.parent_expires_at,"SESSION_UNAVAILABLE");
+    checkCurrent(authority,now,s.subject,s.auth_generation,s.parent_expires_at)
+   }
    run("UPDATE reward_session SET last_seen=? WHERE hash=?",now,h);
-   return fn(s.account,now,h,s);
+   const result=fn(s.account,now,h,s);
+   if(joint){
+    const done=time();need(done<s.expires&&done-s.last_seen<IDLE_MS,"SESSION_UNAVAILABLE");
+    checkCurrent(authority,done,s.subject,s.auth_generation,s.parent_expires_at)
+   }
+   return result;
   });
  }
  function purchase(token,input){
@@ -133,12 +211,22 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
  function availableInventory(token){return authenticated(token,account=>ledger.availableInventory(account))}
  function rotate(token){return authenticated(token,(a,now,h,s)=>{
   run("UPDATE reward_session SET revoked=? WHERE hash=?",now,h);
-  return session(a,now,s.expires);
+  return session(a,now,s.expires,s.auth_generation,s.parent_expires_at);
  })}
- function logout(token){return authenticated(token,(a,now,h)=>{
+ function logout(token){
+  if(joint){
+   need(valid(token,HASH),"SESSION_UNAVAILABLE");
+   return tx(true,()=>{
+    const now=time(),h=hash(token),s=one("SELECT revoked FROM reward_session WHERE hash=?",h);
+    need(s,"SESSION_UNAVAILABLE");
+    if(s.revoked===null)run("UPDATE reward_session SET revoked=? WHERE hash=?",now,h);
+    return {revoked:true}
+   })
+  }return authenticated(token,(a,now,h)=>{
   run("UPDATE reward_session SET revoked=? WHERE hash=?",now,h);return {revoked:true};
  })}
- function revokeAll(token){return authenticated(token,(a,now)=>{
+ function revokeAll(token){
+  need(!joint,"ONB_LIFECYCLE_REQUIRED");return authenticated(token,(a,now)=>{
   run("UPDATE reward_account SET revoked_at=? WHERE id=?",now,a);
   run("UPDATE reward_session SET revoked=? WHERE account=? AND revoked IS NULL",now,a);
   return {revoked:true};
@@ -146,6 +234,7 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
  // Trusted fixture operator only. Hold is intentionally not deletion,
  // relink/merge, confiscation, or a real erasure policy.
  function holdFixture(subject){
+  need(!joint,"ONB_LIFECYCLE_REQUIRED");
   need(valid(subject,/^fixture-sub-[a-f0-9]{64}$/),"BAD_SUBJECT");
   return tx(true,()=>{
    const now=time(),a=one("SELECT id FROM reward_account WHERE subject=?",subject);
@@ -155,6 +244,42 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
    return {held:true};
   });
  }
- return {api:Object.freeze({issueChallenge,completeLink,wallet,purchase,recover,history,availableInventory,shopContext,rotate,logout,revokeAll}),holdFixture,time,authenticated};
+ function lifecycleFixture(envelope){
+  need(joint,"JOINT_FIXTURE_REQUIRED");
+  return tx(true,()=>{
+   const now=time(),e=issuer.verifier.verifyLifecycle(envelope,now);
+   need(!one("SELECT 1 FROM reward_link_event WHERE event_id=?",e.eventId),"EVENT_CONFLICT");
+   const seen=one("SELECT * FROM reward_lifecycle_event WHERE event_id=?",e.eventId);
+   const receipt=(row,subject)=>({originalEventId:row.event_id,subject,generation:row.generation,disposition:row.disposition,eventDigest:row.event_digest,committedAt:row.committed_at});
+   if(seen){need(seen.assertion_digest===e.assertionDigest,"EVENT_CONFLICT");return receipt(seen,e.subject)}
+   let a=one("SELECT * FROM reward_account WHERE subject=?",e.subject);
+   if(!a){
+    need(e.disposition!=="active","ACCOUNT_GENERATION");
+    const id="test-"+rand(16);
+    need(!one("SELECT 1 FROM reward_journal WHERE account=? UNION ALL SELECT 1 FROM reward_run_event WHERE account=? LIMIT 1",id,id),"ACCOUNT_COLLISION");
+    run("INSERT INTO reward_account(id,subject,created,auth_generation,disposition,held,revoked_at) VALUES(?,?,?,?,?,1,?)",id,e.subject,now,e.generation,e.disposition,now);
+    a=one("SELECT * FROM reward_account WHERE id=?",id)
+   }else{
+    // A fresh signed retry of a committed semantic event recovers the old
+    // commit time even after subsequent generations. No repeated mutation.
+    const previous=one("SELECT * FROM reward_lifecycle_event WHERE account=? AND generation=? ORDER BY rowid LIMIT 1",a.id,e.generation);
+    if(previous){
+     need(previous.event_digest===e.eventDigest,"LIFECYCLE_CONFLICT");
+     need(one("SELECT count(*) n FROM reward_lifecycle_event").n<20000,"FIXTURE_CAPACITY");
+     run("INSERT INTO reward_lifecycle_event VALUES(?,?,?,?,?,?,?,?)",e.eventId,a.id,e.generation,e.disposition,e.effectiveAt,e.eventDigest,e.assertionDigest,previous.committed_at);
+     return receipt({...previous,event_id:e.eventId},e.subject)
+    }
+    need(e.generation>a.auth_generation,"ACCOUNT_GENERATION");
+    need(a.disposition!=="erased"&&(a.disposition!=="erasing"||e.disposition==="erased"),"ERASURE_FENCE");
+    need(e.disposition!=="active"||["revoked","held"].includes(a.disposition),"ACCOUNT_GENERATION");
+    run("UPDATE reward_account SET auth_generation=?,disposition=?,held=?,revoked_at=? WHERE id=?",e.generation,e.disposition,e.disposition==="active"?0:1,now,a.id);
+    run("UPDATE reward_session SET revoked=? WHERE account=? AND revoked IS NULL",now,a.id)
+   }
+   need(one("SELECT count(*) n FROM reward_lifecycle_event").n<20000,"FIXTURE_CAPACITY");
+   run("INSERT INTO reward_lifecycle_event VALUES(?,?,?,?,?,?,?,?)",e.eventId,a.id,e.generation,e.disposition,e.effectiveAt,e.eventDigest,e.assertionDigest,now);
+   return receipt(one("SELECT * FROM reward_lifecycle_event WHERE event_id=?",e.eventId),e.subject)
+  })
+ }
+ return {api:Object.freeze({issueChallenge,completeLink,wallet,purchase,recover,history,availableInventory,shopContext,rotate,logout,...(joint?{}:{revokeAll})}),holdFixture,time,authenticated,lifecycleFixture};
 }
-module.exports=Object.freeze({ACCOUNT_DDL,issuerContract,attachAccounts});
+module.exports=Object.freeze({ACCOUNT_DDL,JOINT_DDL,issuerContract,jointIssuerContract,attachAccounts});
