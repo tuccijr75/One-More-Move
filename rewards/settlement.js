@@ -2,7 +2,10 @@
 // RWD-008: offline operator-only settlement. No player or live grant endpoint.
 const {createHash}=require("node:crypto");
 const POLICY=1;
-const amount=rank=>rank===1?1000:rank===2?650:rank===3?400:rank<=10?200:rank<=25?100:25;
+// Single tier definition for both current and historical admitted ranks.
+const TIERS=Object.freeze([[1,1000],[2,650],[3,400],[10,200],[25,100]]);
+const amount=rank=>TIERS.find(([limit])=>rank<=limit)?.[1]??25;
+const historicalAmountSQL="CASE "+TIERS.map(([limit,credits])=>"WHEN json_extract(j.value,'$.rank')<="+limit+" THEN "+credits).join(" ")+" ELSE 25 END";
 const hash=x=>createHash("sha256").update(JSON.stringify(x),"utf8").digest("hex");
 const SETTLEMENT_DDL=`
 CREATE TABLE reward_settlement (
@@ -49,6 +52,39 @@ function attachSettlement({db,tx,entitlements,time,grantFixture,requireThat,exac
    WHERE s.slot=? AND s.rowid=(SELECT max(s2.rowid) FROM reward_settlement_line l2 JOIN reward_settlement s2 ON s2.op=l2.op WHERE l2.ref=l.ref AND s2.slot=s.slot) ORDER BY l.ref LIMIT 2049`,r.slot);
   need(history.length<=2048,"FIXTURE_CAPACITY");
   const prior=new Map(history.map(x=>[x.ref,x])),lines=[];
+  // JC3: the immutable admission history is authoritative even before the
+  // first settlement. Only actually admitted revisions count; skipped
+  // revision numbers are not evidence of a removal. Compare award amounts,
+  // not rank alone (several ranks share the same tier).
+  const admittedRows=all(`WITH revisions AS (
+    SELECT rows_json,row_number() OVER(ORDER BY revision) AS ord FROM reward_final_manifest WHERE slot=? AND revision<?
+   ), eligible AS (
+    SELECT ord,json_extract(j.value,'$.awardRef') AS ref,json_extract(j.value,'$.subject') AS subject,
+      ${historicalAmountSQL} AS target
+    FROM revisions,json_each(rows_json) j WHERE json_extract(j.value,'$.kind')='eligible'
+   ), observed AS (
+    SELECT *,lag(target) OVER(PARTITION BY ref ORDER BY ord) AS previous,
+      row_number() OVER(PARTITION BY ref ORDER BY ord DESC) AS newest FROM eligible
+   )
+   SELECT ref,min(subject) AS subject,max(subject) AS lastSubject,max(target) AS highest,
+    max(CASE WHEN newest=1 THEN target END) AS target,
+    max(CASE WHEN previous>target THEN 1 ELSE 0 END) AS lowered,
+    CASE WHEN count(*)<(SELECT count(*) FROM revisions)-min(ord)+1 THEN 1 ELSE 0 END AS missing
+   FROM observed GROUP BY ref ORDER BY ref LIMIT 2049`,r.slot,r.revision);
+  need(admittedRows.length<=2048,"FIXTURE_CAPACITY");
+  const admitted=new Map(admittedRows.map(x=>{need(x.subject===x.lastSubject,"SETTLEMENT_HISTORY_CONFLICT");return [x.ref,x]}));
+  // Actual payments come from immutable linked journal grants, never a
+  // mutable net wallet balance or an unchecked last-line projection.
+  const totals=all(`SELECT l.ref,coalesce(sum(j.delta),0) AS paid,
+    sum(CASE WHEN j.op IS NULL OR j.kind!='grant' OR j.delta!=l.delta
+       OR a.id IS NULL OR j.account!=a.id OR j.award_ref!='fixture-settle-'||substr(l.grant_op,11)
+       THEN 1 ELSE 0 END) AS invalid
+   FROM reward_settlement_line l JOIN reward_settlement s ON s.op=l.op
+   LEFT JOIN reward_journal j ON j.op=l.grant_op LEFT JOIN reward_account a ON a.subject=l.subject
+   WHERE s.slot=? AND l.delta>0 GROUP BY l.ref LIMIT 2049`,r.slot);
+  need(totals.length<=2048,"FIXTURE_CAPACITY");
+  const paidByRef=new Map(totals.map(x=>{need(x.invalid===0&&Number.isSafeInteger(x.paid)&&x.paid>0,"SETTLEMENT_HISTORY_CONFLICT");return [x.ref,x.paid]}));
+  for(const old of history)need(old.paid===(paidByRef.get(old.ref)??0),"SETTLEMENT_HISTORY_CONFLICT");
   const currentHolds=new Set(f.rows.filter(x=>x.kind==="held").map(x=>x.holdRef));
   // Hold references intentionally cannot identify recipients. A disappeared
   // hold could represent a newly eligible subject; conservatively require
@@ -63,20 +99,30 @@ function attachSettlement({db,tx,entitlements,time,grantFixture,requireThat,exac
     const old=prior.get(row.holdRef);prior.delete(row.holdRef);
     lines.push({ref:row.holdRef,subject:null,account:null,target:0,paid:0,delta:0,state:"REVIEW",reason:old?.reason??row.reason});continue;
    }
-   const ref=row.awardRef,subject=row.subject,target=amount(row.rank),old=prior.get(ref);prior.delete(ref);
-   const account=one("SELECT id,held FROM reward_account WHERE subject=?",subject);
-   const paid=old?.paid??0;
+   const ref=row.awardRef,subject=row.subject,target=amount(row.rank),old=prior.get(ref),past=admitted.get(ref);prior.delete(ref);admitted.delete(ref);
+   need((!past||past.subject===subject)&&(!old||old.subject===subject),"SETTLEMENT_HISTORY_CONFLICT");
+   // In v5 the committed signed link event is the existing admission
+   // evidence. An inert association alone cannot receive an award. Future
+   // generation/paid eligibility fields must extend this guard, not bypass it.
+   const account=one("SELECT a.id,a.held,EXISTS(SELECT 1 FROM reward_link_event e JOIN reward_challenge c ON c.hash=e.challenge_hash WHERE e.account=a.id AND c.consumed IS NOT NULL) AS admitted FROM reward_account a WHERE a.subject=?",subject);
+   const paid=paidByRef.get(ref)??0;
    let state="PAID",reason="ENTITLED",delta=0;
    if(old?.state==="REVIEW"){state="REVIEW";reason=old.reason}
    else if(unresolvedPriorHold&&(!old||ambiguousExisting.get(r.slot,r.revision,JSON.stringify([...currentHolds]),ref))){state="REVIEW";reason="UNRESOLVED_PREVIOUS_HOLD"}
-   else if((old&&target<old.target)||target<paid){state="REVIEW";reason="NEGATIVE_CORRECTION"}
+   else if(past?.missing){state="REVIEW";reason="REMOVED_RECIPIENT"}
+   else if(past?.lowered||(past&&target<past.highest)||(old&&target<old.target)||target<paid){state="REVIEW";reason="NEGATIVE_CORRECTION"}
    else if(account?.held){state="REVIEW";reason="ACCOUNT_HELD"}
-   else if(!account){state="PENDING_LINK";reason="UNLINKED"}
+   else if(!account?.admitted){state="PENDING_LINK";reason="UNLINKED"}
    else delta=target-paid;
-   lines.push({ref,subject,account:account?.id??null,target,paid:paid+delta,delta,state,reason});
+   lines.push({ref,subject,account:account?.admitted?account.id:null,target,paid:paid+delta,delta,state,reason});
   }
   // A disappeared recipient is never silently cancelled or debited.
-  for(const old of prior.values())lines.push({ref:old.ref,subject:old.subject,account:null,target:0,paid:old.paid,delta:0,state:"REVIEW",reason:old.state==="REVIEW"?old.reason:"REMOVED_RECIPIENT"});
+  for(const [ref,past] of admitted){
+   const old=prior.get(ref);prior.delete(ref);
+   need(!old||old.subject===past.subject,"SETTLEMENT_HISTORY_CONFLICT");
+   lines.push({ref,subject:past.subject,account:null,target:past.target,paid:paidByRef.get(ref)??0,delta:0,state:"REVIEW",reason:old?.state==="REVIEW"?old.reason:"REMOVED_RECIPIENT"});
+  }
+  for(const old of prior.values())lines.push({ref:old.ref,subject:old.subject,account:null,target:old.target,paid:paidByRef.get(old.ref)??0,delta:0,state:"REVIEW",reason:old.state==="REVIEW"?old.reason:"REMOVED_RECIPIENT"});
   need(lines.length<=2048,"FIXTURE_CAPACITY");
   lines.sort((a,b)=>a.ref.localeCompare(b.ref));
   const planDigest=hash([POLICY,r.slot,r.revision,r.manifestDigest,lines]);

@@ -137,3 +137,79 @@ test("independent same-operation retry returns original receipt exactly once",as
 test("linked second place and boundary tiers pay exact approved amounts",t=>{
  const f=setup(t),xs=[2,10,11,25,26].map(n=>link(f,n)),b=batch(f,source({n:26,tie:false}));apply(f,b,preview(f,b));a.deepEqual(xs.map(x=>balance(f,x)),[650,200,100,100,25]);
 });
+
+test("JC3 stage-only removed eligible recipient retains target and review without payout",t=>{
+ const f=setup(t),b=batch(f,source({n:2,tie:false}));admit(f,b);
+ const ref=b.p.projected.rows[1].awardRef,c=batch(f,source({n:1,revision:2,sequence:5,tie:false})),p=preview(f,c);
+ a.equal(p.pending,1);a.equal(p.review,1);a.equal(p.credits,0);a.equal(count(f,"reward_journal"),0);
+ const r=apply(f,c,p);const line=raw(f,db=>db.prepare("SELECT * FROM reward_settlement_line WHERE op=? AND ref=?").get(r.operationId,ref));
+ a.equal(line.target,650);a.equal(line.paid,0);a.equal(line.delta,0);a.equal(line.reason,"REMOVED_RECIPIENT");
+ a.equal(f.l.entitlements.readFinalFixture(1,1).rows[1].awardRef,ref);
+ const x=link(f,2),next=batch(f,source({n:2,revision:3,sequence:6,tie:false})),q=preview(f,next);
+ a.equal(q.review,1);a.equal(q.credits,0);apply(f,next,q,"fixture-settle-return");a.equal(balance(f,x),0);
+});
+test("JC3 stage-only lower correction cannot become automatically payable",t=>{
+ const f=setup(t),x=link(f,1),b=batch(f,source({tie:false}));admit(f,b);
+ const c=batch(f,corrected()),p=preview(f,c);a.equal(p.review,1);a.equal(p.credits,0);apply(f,c,p);
+ const line=raw(f,db=>db.prepare("SELECT * FROM reward_settlement_line WHERE subject=?").get(rewardSubject(subjectKey,scope,pid(1))));
+ a.equal(line.reason,"NEGATIVE_CORRECTION");a.equal(line.paid,0);a.equal(balance(f,x),0);
+});
+test("JC3 admitted unchanged and positive correction pays only current target after approval",t=>{
+ const f=setup(t),x=link(f,3),b=batch(f,source({tie:false}));admit(f,b);
+ const c=batch(f,corrected()),p=preview(f,c);a.equal(p.credits,1000);a.equal(p.ready,1);a.equal(p.review,1);
+ apply(f,c,p);a.equal(balance(f,x),1000);a.equal(count(f,"reward_journal"),1);
+ const next=preview(f,c);a.equal(next.credits,0);a.equal(next.alreadyPaid,1);
+});
+test("JC3 omitted in intermediate admitted final cannot silently reappear",t=>{
+ const f=setup(t),x=link(f,2),b=batch(f,source({n:2,tie:false}));admit(f,b);
+ admit(f,batch(f,source({n:1,revision:2,sequence:5,tie:false})));
+ const c=batch(f,source({n:2,revision:3,sequence:6,tie:false})),p=preview(f,c);
+ a.equal(p.review,1);a.equal(p.credits,0);apply(f,c,p);a.equal(balance(f,x),0);
+});
+test("JC3 intervening lower admitted amount remains review even after staged restoration",t=>{
+ const f=setup(t),x=link(f,1);admit(f,batch(f,source({tie:false})));admit(f,batch(f,corrected()));
+ const c=batch(f,source({revision:3,sequence:6,tie:false})),p=preview(f,c);
+ a(p.review>=1);a.equal(p.credits,0);apply(f,c,p);a.equal(balance(f,x),0);
+});
+test("JC2 inert existing association is not admission or payable ownership",t=>{
+ const f=setup(t),subject=rewardSubject(subjectKey,scope,pid(1)),id="test-inert-probe";
+ raw(f,db=>db.prepare("INSERT INTO reward_account(id,subject,created) VALUES(?,?,?)").run(id,subject,NOW));
+ const b=batch(f,source({n:1})),p=preview(f,b);
+ a.equal(p.ready,0);a.equal(p.pending,1);a.equal(p.pendingCredits,1000);a.equal(count(f,"reward_journal"),0);
+ apply(f,b,p);a.equal(count(f,"reward_journal"),0);a.equal(count(f,"reward_session"),0);
+ const x=link(f,1);a.equal(x.accountId,id);
+ const q=preview(f,b);a.equal(q.credits,1000);apply(f,b,q,"fixture-settle-admitted");a.equal(balance(f,x),1000);
+});
+test("JC3 paid totals follow settlement-linked journal grants not net wallet",t=>{
+ const f=setup(t),x=link(f,3),b=batch(f,source({tie:false}));apply(f,b,preview(f,b));
+ const spent=f.l.accounts.purchase(x.token,{operationId:"op-spend-proof",rewardId:"demolition",quantity:1,catalogVersion:1});
+ a.equal(spent.balanceAfter,200);
+ const c=batch(f,corrected()),p=preview(f,c);a.equal(p.credits,600);apply(f,c,p,"fixture-settle-positive");a.equal(balance(f,x),800);
+ const q=preview(f,c);a.equal(q.alreadyPaid,1);a.equal(q.credits,0);
+});
+test("JC3 corrupt historical paid projection cannot generate another grant",t=>{
+ const f=setup(t),x=link(f,1),b=batch(f,source({n:1}));apply(f,b,preview(f,b));
+ // Deliberate isolated corruption for fault injection only; restore the
+ // exact trigger before calling the planner. Production has no such writer.
+ raw(f,db=>{const trigger=db.prepare("SELECT sql FROM sqlite_schema WHERE name='reward_settlement_line_no_update'").get().sql;
+ db.exec("DROP TRIGGER reward_settlement_line_no_update");db.exec("UPDATE reward_settlement_line SET paid=0");db.exec(trigger)});
+ reject(()=>preview(f,b),"SETTLEMENT_HISTORY_CONFLICT");
+ a.equal(balance(f,x),1000);a.equal(count(f,"reward_journal"),1);
+});
+
+test("JC3 skipped revision numbers and rank movement within same tier are not adverse corrections",t=>{
+ const f=setup(t),x=link(f,4),b=batch(f,source({n:6,tie:false}));admit(f,b);
+ const next=source({n:6,revision:5,sequence:8,tie:false});
+ // Rank four moves to five within the same 200 MC tier. No admitted
+ // revision between 1 and 5; do not invent missing recipient history.
+ const rows=next.final.scores;[rows[3],rows[4]]=[rows[4],rows[3]];
+ rows.forEach((r,i)=>{r.rank=i+1;r.score=999-i;r.points=points(i+1)});
+ const c=batch(f,reseal(next)),p=preview(f,c);a.equal(p.credits,200);a.equal(p.review,0);apply(f,c,p);
+ a.equal(balance(f,x),200);
+});
+test("JC3 conflicting grant account cannot authorize additional payout",t=>{
+ const f=setup(t),x=link(f,1),y=link(f,2),b=batch(f,source({n:2}));apply(f,b,preview(f,b));
+ raw(f,db=>{const trigger=db.prepare("SELECT sql FROM sqlite_schema WHERE name='reward_no_update'").get().sql;
+ db.exec("DROP TRIGGER reward_no_update");db.prepare("UPDATE reward_journal SET account=? WHERE account=?").run(y.accountId,x.accountId);db.exec(trigger)});
+ reject(()=>preview(f,b),"SETTLEMENT_HISTORY_CONFLICT");a.equal(count(f,"reward_journal"),2);
+});
