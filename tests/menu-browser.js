@@ -1,5 +1,5 @@
 "use strict";
-// Isolated actual shipping-menu Edge gate. No production endpoints, credentials, or service
+// Isolated paid desktop menu Chromium gate. No production endpoints, credentials, or service
 // mutation. The allowlist is test-only; never package this server/worker.
 const fs=require("node:fs"),path=require("node:path"),os=require("node:os"),http=require("node:http"),{spawn,execFileSync}=require("node:child_process");
 const root=path.resolve(__dirname,".."),sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -7,7 +7,7 @@ const testFiles=new Set(["tests/menu-ui.js","tests/local-worker.js","tests/local
 async function main(){
  execFileSync(process.execPath,[path.join(root,"scripts/build-web.js"),"--check"],{cwd:root,stdio:"inherit"});
  execFileSync(process.execPath,[path.join(__dirname,"local-data.js")],{cwd:root,stdio:"inherit"});
- const dist=path.join(root,"dist","web"),manifest=JSON.parse(fs.readFileSync(path.join(dist,"build-manifest.json"),"utf8")),allowed=new Set(Object.keys(manifest.files));
+ const dist=require("./reward-shell.js").rewardFixture(root),manifest=JSON.parse(fs.readFileSync(path.join(dist,"build-manifest.json"),"utf8")),allowed=new Set(Object.keys(manifest.files));
  const edge=process.env.OMM_TEST_EDGE||"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
  if(!fs.existsSync(edge))throw Error("Set OMM_TEST_EDGE to installed Edge executable");
  const profile=fs.mkdtempSync(path.join(os.tmpdir(),"omm-local-edge-"));

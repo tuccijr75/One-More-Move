@@ -115,8 +115,8 @@ const OMMRewardEntry=(()=>{
    anchors.forEach(n=>n.remove());
   }})
  }
- // The web distribution contains rewards/ at its own root. Electron's exact
- // app/index.html is next to the source-owned sibling rewards directory.
+ // Paid Electron app/index.html is next to the source-owned sibling
+ // rewards directory. HTTP layout is used only by isolated browser tests.
  // Fixed paths only; no user/remote-supplied scripts or dynamic code.
  function load(){
   const base=new URL(location.protocol==="file:"&&new URL(".",location.href).pathname.endsWith("/app/")?"../rewards/":"rewards/",location.href);
@@ -131,7 +131,3 @@ const OMMRewardHost=OMMRewardEntry.load().catch(()=>{
  return null
 });
 
-// Web-only static shell cache. Failure to install never blocks ordinary play.
-if(location.protocol!=="file:"&&window.isSecureContext&&"serviceWorker" in navigator){
- navigator.serviceWorker.register(new URL("sw.js",location.href),{scope:"./",updateViaCache:"none"}).catch(()=>{});
-}

@@ -15,17 +15,21 @@ function digest(data, algorithm = "sha256") {
 }
 
 function prepare() {
+  // Reject a hand-crafted manifest or stale paid fixture even if its
+  // self-reported hashes agree. Only exact current free output may publish.
+  const builder=require("./build-web.js");
+  builder.verifyShell(DIRECTORY,builder.assembleShell(path.resolve(__dirname,".."),builder.freeAssets(path.resolve(__dirname,".."))));
   const manifestBytes = fs.readFileSync(manifestPath);
   const manifest = JSON.parse(manifestBytes.toString("utf8"));
   if (manifest.schema !== 1 || !manifest.files || Array.isArray(manifest.files)) {
     throw new Error("Invalid web manifest");
   }
   const names = Object.keys(manifest.files).sort();
-  for (const required of ["index.html", "grid.js", "ai.js", "config.js", "generation.js", "movement.js", "progression.js", "state.js", "storage.js", "presentation.js", "game.js", "style.css", "touch-controls.js", "rewards.js", "reward-entry.js", "reward-entry.css", "rewards/local-play.js", "rewards/ui/ascension.js", "rewards/ui/ascension-view.js", "rewards/ui/ascension.css", "rewards/ui/shop.js", "rewards/ui/shop.css", "sw.js"]) {
+  for (const required of ["index.html", "grid.js", "ai.js", "config.js", "generation.js", "movement.js", "progression.js", "state.js", "storage.js", "presentation.js", "game.js", "style.css", "touch-controls.js", "web-offline.js", "sw.js"]) {
     if (!names.includes(required)) throw new Error("Missing required file: " + required);
   }
   const files = names.map(name => {
-    if (!/^(index\.html|grid\.js|ai\.js|config\.js|generation\.js|movement\.js|progression\.js|state\.js|storage\.js|presentation\.js|game\.js|style\.css|touch-controls\.js|sw\.js|rewards\.js|reward-entry\.(?:js|css)|rewards\/(?:local-play\.js|ui\/(?:ascension\.js|ascension-view\.js|ascension\.css|shop\.js|shop\.css))|assets\/[A-Za-z0-9 _.-]+\.(png|jpg|jpeg|svg|webp|ico))$/i.test(name)
+    if (!/^(index\.html|grid\.js|ai\.js|config\.js|generation\.js|movement\.js|progression\.js|state\.js|storage\.js|presentation\.js|game\.js|style\.css|touch-controls\.js|sw\.js|web-offline\.js|assets\/[A-Za-z0-9 _.-]+\.(png|jpg|jpeg|svg|webp|ico))$/i.test(name)
         || name.includes("..")) throw new Error("Refusing unexpected deployment path: " + name);
     const bytes = fs.readFileSync(path.join(DIRECTORY, name));
     if (digest(bytes) !== manifest.files[name]) throw new Error("File digest mismatch: " + name);

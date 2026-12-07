@@ -18,7 +18,7 @@ function fixture(){
  const lost=j.bind({...l.accounts,purchase(token,req){dispatches++;l.accounts.purchase(token,req);throw Error("lost upstream receipt")}},x.token);
  return {shop,lost,dispatches:()=>dispatches,close(){j.close();l.close()}}
 }
-async function launch(url){
+async function launch(url,paid=true){
  const child=spawn(edge,["--headless","--disable-gpu","--no-first-run","--disable-background-networking","--disable-sync","--disable-component-update","--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1","--remote-debugging-port=0","--remote-debugging-address=127.0.0.1","--user-data-dir="+profile,"about:blank"],{stdio:"ignore"});
  let ws;
  try{
@@ -32,21 +32,21 @@ async function launch(url){
   });
   const evaluate=async expression=>{const v=await call("Runtime.evaluate",{expression,awaitPromise:true,returnByValue:true});if(v.exceptionDetails)throw Error(v.exceptionDetails.exception?.description||v.exceptionDetails.text);return v.result.value};
   const network=offline=>call("Network.emulateNetworkConditions",{offline,latency:0,downloadThroughput:-1,uploadThroughput:-1});
-  const navigate=async()=>{await call("Page.navigate",{url});await until(()=>evaluate("location.href==="+json(url)+"&&document.readyState==='complete'&&typeof OMMRewardHost!=='undefined'"),"shipping document");a(await evaluate("OMMRewardHost.then(x=>!!x)"))};
+  const navigate=async()=>{await call("Page.navigate",{url});await until(()=>evaluate("location.href==="+json(url)+"&&document.readyState==='complete'&&typeof window.__ommGetState==='function'"),"shipping document");if(paid){await until(()=>evaluate("typeof OMMRewardHost!=='undefined'"),"paid host");a(await evaluate("OMMRewardHost.then(x=>!!x)"))}};
   return {evaluate,network,navigate,async close(){try{await call("Browser.close")}catch{}ws.close();await until(()=>child.exitCode!==null||child.signalCode!==null,"Edge exit");await sleep(250)},child}
  }catch(e){ws?.close();child.kill();throw e}
 }
 async function main(){
  execFileSync(process.execPath,[path.join(root,"scripts/build-web.js"),"--check"],{cwd:root,stdio:"inherit"});
  execFileSync(process.execPath,[path.join(__dirname,"local-data.js")],{cwd:root,stdio:"inherit"});
- const dist=path.join(root,"dist/web"),manifest=JSON.parse(fs.readFileSync(path.join(dist,"build-manifest.json"),"utf8")),names=new Set(Object.keys(manifest.files));
+ const freeDist=path.join(root,"dist/web"),dist=require("./reward-shell.js").rewardFixture(root),manifest=JSON.parse(fs.readFileSync(path.join(dist,"build-manifest.json"),"utf8")),names=new Set(Object.keys(manifest.files));
  // A second complete build is generated from a separate source directory.
  // Only a neutral test CSS source comment changes; never patch built files.
- const nextRoot=path.join(tmp,"next");for(const n of ["app","rewards","scripts"])fs.cpSync(path.join(root,n),path.join(nextRoot,n),{recursive:true});
+ const nextRoot=path.join(tmp,"next");for(const n of ["app","rewards","scripts","package.json"])fs.cpSync(path.join(root,n),path.join(nextRoot,n),{recursive:true});
  fs.appendFileSync(path.join(nextRoot,"app/reward-entry.css"),"\n/* isolated qualification generation */\n");
  execFileSync(process.execPath,[path.join(nextRoot,"scripts/build-web.js")],{cwd:nextRoot,stdio:"inherit"});
- const next=path.join(nextRoot,"dist/web"),nextManifest=JSON.parse(fs.readFileSync(path.join(next,"build-manifest.json"),"utf8"));
- let transport=true,build=dist,corrupt=false,purchases=0,requests=0,networkFailures=0;
+ const next=require("./reward-shell.js").rewardFixture(nextRoot),nextManifest=JSON.parse(fs.readFileSync(path.join(next,"build-manifest.json"),"utf8"));
+ let transport=true,build=dist,corrupt=false,purchases=0,requests=0,networkFailures=0,servedNames=names;
  const f=fixture(),server=http.createServer(async(req,res)=>{
   requests++;if(!transport){networkFailures++;req.socket.destroy();return}
   let name;try{name=decodeURIComponent(req.url.slice(1))}catch{res.writeHead(400);return res.end()}
@@ -64,7 +64,7 @@ async function main(){
    }catch(e){console.error("fixture route",e.message);res.writeHead(500);return res.end()}
   }
   const key=name==="omm/"?"index.html":name.startsWith("omm/")?name.slice(4):"";
-  if(req.method!=="GET"||!names.has(key)){res.writeHead(404);return res.end()}
+  if(req.method!=="GET"||!servedNames.has(key)){res.writeHead(404);return res.end()}
   let bytes=fs.readFileSync(path.join(build,key));if(corrupt&&key==="reward-entry.css")bytes=Buffer.concat([bytes,Buffer.from("\n/* corrupt upload */")]);
   res.writeHead(200,{"Content-Type":key.endsWith(".html")?"text/html":key.endsWith(".css")?"text/css":key.endsWith(".png")?"image/png":"text/javascript","Cache-Control":"no-store"});res.end(bytes)
  });
@@ -148,8 +148,26 @@ async function main(){
   const rollback=await seedWorker(false);a.deepEqual(rollback.run,saved.run);a.equal(rollback.pendingConsumption,1);a.equal(rollback.inventory.demolition,1);a.deepEqual(await b.evaluate("offlineTest.call('uses')"),uses);
   pass(true,"same-engine shell rollback preserves checkpoint and use ledger");
   pass(await b.evaluate("caches.has('omm-unrelated-fixture')"),"cache cleanup leaves other origin storage untouched");
-  fs.writeFileSync(path.join(root,"offline-browser.json"),json({checks,networkFailures,requests,purchases,dispatches:f.dispatches(),restartWallMs:restartedAt,cacheFiles:names.size-1,profile,mode:rollback.run.state.seedMode,manifest:hash(fs.readFileSync(path.join(dist,"build-manifest.json")))}));
-  a.equal(checks.length,19);console.log("PASS "+checks.length+" / "+checks.length+" offline browser checks");
+  // The release is now free-only. A test origin previously running the
+  // paid fixture switches to the real free shell without deleting saves.
+  const freeManifest=JSON.parse(fs.readFileSync(path.join(freeDist,"build-manifest.json"),"utf8"));
+  transport=true;build=freeDist;servedNames=new Set(Object.keys(freeManifest.files));await b.network(false);
+  await b.evaluate("(async()=>{const r=await navigator.serviceWorker.getRegistration();await r.update();return true})()");
+  await until(()=>b.evaluate("navigator.serviceWorker.getRegistration().then(r=>r.waiting?.state==='installed')"),"free shell waiting");
+  await b.close();b=null;transport=false;b=await launch(url,false);await b.network(true);await b.navigate();
+  pass(await b.evaluate("!navigator.onLine&&!!navigator.serviceWorker.controller&&!!window.__ommGetState()"),"actual free Classic cold-starts offline");
+  pass(await b.evaluate("!document.querySelector('#omm-open-ascension,#omm-open-rewards,#omm-reward-host,#omm-reward-status')&&typeof OMMRewardHost==='undefined'&&typeof OMMRewards==='undefined'&&typeof OMMLocalPlay==='undefined'&&typeof OMMAscension==='undefined'&&typeof OMMShop==='undefined'"),"free document has no reward controls or runtime globals");
+  const freeCache=await b.evaluate("(async()=>{const names=(await caches.keys()).filter(x=>x.startsWith('omm-shell-v1:'));if(names.length!==1)return null;const c=await caches.open(names[0]);const out={};for(const req of await c.keys()){const r=await c.match(req);out[decodeURIComponent(new URL(req.url).pathname).slice(5)]=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await r.arrayBuffer())),x=>x.toString(16).padStart(2,'0')).join('')}return out})()");
+  const freeExpected={...freeManifest.files};delete freeExpected["sw.js"];a.deepEqual(freeCache,freeExpected);
+  pass(true,"free cache contains exact free assets only; earlier paid fixture cache retired");
+  pass(await b.evaluate("Promise.all(['rewards.js','reward-entry.js','rewards/local-play.js','rewards/ui/shop.js'].map(n=>fetch('/omm/'+n).then(r=>!r.ok,()=>true))).then(a=>a.every(Boolean))"),"free offline cache cannot serve reward assets");
+  const classic=await b.evaluate("(async()=>{document.querySelector('[data-command=manual]').click();const d=document.querySelector('.seed-dialog');d.querySelector('input[name=seed]').value='777';d.querySelector('button[type=submit]').click();const s=window.__ommGetState(),p=s.player,delta=[[1,0],[-1,0],[0,1],[0,-1]].find(([x,y])=>p.x+x>=0&&p.x+x<10&&p.y+y>=0&&p.y+y<10&&!s.walls.has((p.x+x)+','+(p.y+y))&&!s.enemies.some(e=>e.x===p.x+x&&e.y===p.y+y));if(!delta)return false;document.getElementById('game').dispatchEvent(new KeyboardEvent('keydown',{key:delta[0]===1?'ArrowRight':delta[0]===-1?'ArrowLeft':delta[1]===1?'ArrowDown':'ArrowUp',bubbles:true,cancelable:true}));for(let i=0;i<100;i++){if(window.__ommGetState().turns>0)return true;await new Promise(r=>setTimeout(r,10))}return false})()");
+  pass(classic,"free Classic genuine offline move and existing Seed control");
+  pass(await b.evaluate("caches.has('omm-unrelated-fixture')"),"free transition preserves unrelated origin cache");
+  transport=true;await b.network(false);
+  pass(await b.evaluate("Promise.all(['rewards.js','reward-entry.js','rewards/local-play.js','rewards/ui/shop.js'].map(n=>fetch('/omm/'+n).then(r=>r.status===404))).then(a=>a.every(Boolean))"),"free online distribution returns 404 for reward assets");
+  fs.writeFileSync(path.join(root,"offline-browser.json"),json({checks,networkFailures,requests,purchases,dispatches:f.dispatches(),restartWallMs:restartedAt,cacheFiles:names.size-1,profile,mode:rollback.run.state.seedMode,fixtureManifest:hash(fs.readFileSync(path.join(dist,"build-manifest.json"))),freeManifest:hash(fs.readFileSync(path.join(freeDist,"build-manifest.json")))}));
+  a.equal(checks.length,26);console.log("PASS "+checks.length+" / "+checks.length+" offline browser checks");
  }finally{if(b)await b.close().catch(()=>{b.child.kill()});await new Promise(r=>server.close(r));f.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});
