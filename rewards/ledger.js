@@ -55,13 +55,13 @@ CREATE TRIGGER reward_no_delete BEFORE DELETE ON reward_journal
 BEGIN SELECT RAISE(ABORT,'append-only'); END;
 `;
 
-function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements=false,fixtureSettlement=false,fixtureAscension=false,fixtureJoint=null,fixtureLifecycleSigner=null,observeAccount=null,clock=Date.now}={}) {
+function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements=false,fixtureSettlement=false,fixtureAscension=false,fixtureJoint=null,fixtureLifecycleSigner=null,observeAccount=null,observeFinal=null,clock=Date.now}={}) {
   requireThat(typeof filename==="string"&&filename.length>0,"BAD_DATABASE");
   requireThat(integer(busyMs,0,5000),"BAD_TIMEOUT");
   requireThat(typeof clock==="function","BAD_CLOCK");
   const joint=fixtureJoint!==null;
-  requireThat(joint?fixtureIssuer===null&&!fixtureEntitlements&&!fixtureSettlement&&!fixtureAscension&&typeof observeAccount==="function":observeAccount===null&&fixtureLifecycleSigner===null,"JOINT_FIXTURE_CONFIG");
-  const issuer=joint?jointIssuerContract(fixtureJoint,fixtureLifecycleSigner):fixtureIssuer===null?null:issuerContract(fixtureIssuer);
+  requireThat(joint?fixtureIssuer===null&&!fixtureSettlement&&!fixtureAscension&&typeof observeAccount==="function"&&(fixtureEntitlements?fixtureLifecycleSigner!==null&&typeof observeFinal==="function":observeFinal===null):observeAccount===null&&fixtureLifecycleSigner===null&&observeFinal===null,"JOINT_FIXTURE_CONFIG");
+  const issuer=joint?jointIssuerContract(fixtureJoint,fixtureLifecycleSigner,fixtureEntitlements):fixtureIssuer===null?null:issuerContract(fixtureIssuer);
   requireThat(typeof fixtureEntitlements==="boolean"&&(!fixtureEntitlements||issuer),"FIXTURE_ISSUER_REQUIRED");
   requireThat(typeof fixtureSettlement==="boolean"&&(!fixtureSettlement||fixtureEntitlements),"FIXTURE_ENTITLEMENTS_REQUIRED");
   requireThat(typeof fixtureAscension==="boolean"&&(!fixtureAscension||fixtureSettlement),"FIXTURE_SETTLEMENT_REQUIRED");
@@ -69,10 +69,10 @@ function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements
   let outer=null;
   function tx(write,fn) {
     // Trusted internal adapter calls join the authorization transaction.
-    if(outer!==null){requireThat(!write||outer,"TRANSACTION_MODE");return fn();}
+    if(outer!==null){requireThat(!write||outer,"TRANSACTION_MODE");const result=fn();requireThat(!result||typeof result.then!=="function","ASYNC_TRANSACTION");return result;}
     db.exec(write?"BEGIN IMMEDIATE":"BEGIN");
     outer=write;
-    try { const result=fn(); db.exec("COMMIT"); return result; }
+    try { const result=fn(); requireThat(!result||typeof result.then!=="function","ASYNC_TRANSACTION");db.exec("COMMIT"); return result; }
     catch(error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
     finally {outer=null;}
   }
@@ -86,13 +86,13 @@ function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements
         // Fresh isolated database or exact v6 reopen. No legacy subject
         // migration is authorized by this fixture-only foundation.
         if(app===0&&version===0&&objects===0){
-          db.exec(DDL+RUN_DDL+ACCOUNT_DDL+JOINT_DDL);
+          db.exec(DDL+RUN_DDL+ACCOUNT_DDL+JOINT_DDL+(fixtureEntitlements?FINAL_DDL:""));
           db.prepare("INSERT INTO reward_auth_config VALUES(1,?,0)").run(issuer.seal);
           db.exec("PRAGMA application_id="+APP_ID+"; PRAGMA user_version="+JOINT_SCHEMA);
         }else{
           requireThat(app===APP_ID&&version===JOINT_SCHEMA,"WRONG_DATABASE");
           const expected=new DatabaseSync(":memory:"),query="SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name";
-          try{expected.exec(DDL+RUN_DDL+ACCOUNT_DDL+JOINT_DDL);requireThat(JSON.stringify(db.prepare(query).all())===JSON.stringify(expected.prepare(query).all()),"WRONG_DATABASE")}finally{expected.close()}
+          try{expected.exec(DDL+RUN_DDL+ACCOUNT_DDL+JOINT_DDL+(fixtureEntitlements?FINAL_DDL:""));requireThat(JSON.stringify(db.prepare(query).all())===JSON.stringify(expected.prepare(query).all()),"WRONG_DATABASE")}finally{expected.close()}
           requireThat(db.prepare("SELECT seal FROM reward_auth_config WHERE singleton=1").get()?.seal===issuer.seal,"ISSUER_MISMATCH");
         }
         return;
@@ -231,14 +231,14 @@ function openLedger(filename,{busyMs=1000,fixtureIssuer=null,fixtureEntitlements
   }
   const ledger={grantFixture,purchase,wallet,shopView,recover,history,reserveFixture:runs.reserveFixture,commitFixture:runs.commitFixture,runState:runs.runState,activeRun:runs.activeRun,nextRunId:runs.nextRunId,availableInventory:runs.availableInventory,close:()=>db.close()};
   if(issuer){
-    const accounts=attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements,fixtureSettlement,joint,observeAccount});
+    const accounts=attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements,fixtureSettlement,joint,observeAccount,requireOutside:()=>requireThat(outer===null,"AUTH_TRANSACTION")});
     // Joint identity fixture cannot expose legacy unscoped economic writers
     // or legacy settlement. Later admission/currentness uses reviewed gates.
     if(joint)return Object.freeze({accounts:accounts.api,lifecycleFixture(envelope){
       // Never join a surrounding transaction here. The receipt signer must
       // be reachable only after this lifecycle transaction's own COMMIT.
       requireThat(outer===null,"ACK_TRANSACTION");return accounts.lifecycleFixture(envelope);
-    },close:ledger.close});
+    },...(fixtureEntitlements?{entitlements:attachEntitlements({db,tx,issuer,time:accounts.time,requireThat,exact,integer,joint,observeFinal,clock,requireOutside:()=>requireThat(outer===null,"AUTH_TRANSACTION")})}:{}),close:ledger.close});
     ledger.accounts=accounts.api;
     ledger.holdAccountFixture=accounts.holdFixture;
     if(fixtureEntitlements)ledger.entitlements=attachEntitlements({db,tx,issuer,time:accounts.time,requireThat,exact,integer});

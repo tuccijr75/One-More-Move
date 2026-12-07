@@ -76,13 +76,14 @@ function issuerContract(config) {
  const seal=hash(JSON.stringify([1,config.issuer,config.audience,config.scope,config.keyId,config.publicKey.export({type:"spki",format:"der"}).toString("hex")]));
  return {verifier,seal};
 }
-function jointIssuerContract(config,fixtureLifecycleSigner=null){
- const verifier=createJointFixtureVerifier(config,{lifecycleWire:fixtureLifecycleSigner!==null});
+function jointIssuerContract(config,fixtureLifecycleSigner=null,finalAdmission=false){
+ const verifier=createJointFixtureVerifier(config,{lifecycleWire:fixtureLifecycleSigner!==null,finalAdmission});
  const signer=fixtureLifecycleSigner===null?null:createFixtureLifecycleSigner(fixtureLifecycleSigner,config.onb,config.competition);
+ if(finalAdmission&&config.competition.issuer===config.onb.audience)throw Object.assign(Error("CONFIG"),{code:"CONFIG"});
  const tuple=c=>[c.issuer,c.audience,c.scope,c.keyId,c.publicKey.export({type:"spki",format:"der"}).toString("hex")];
- return {verifier,signer,seal:hash(JSON.stringify(["joint-fixture-v1",tuple(config.onb),tuple(config.competition),...(signer?[["lifecycle-wire-v1",signer.seal]]:[])]))};
+ return {verifier,signer,seal:hash(JSON.stringify(["joint-fixture-v1",tuple(config.onb),tuple(config.competition),...(signer?[["lifecycle-wire-v1",signer.seal]]:[]),...(finalAdmission?["final-admission-v1"]:[])]))};
 }
-function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements=false,fixtureSettlement=false,joint=false,observeAccount=null}) {
+function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEntitlements=false,fixtureSettlement=false,joint=false,observeAccount=null,requireOutside=()=>{}}) {
  const need=requireThat;
  const one=(q,...v)=>db.prepare(q).get(...v);
  const run=(q,...v)=>db.prepare(q).run(...v);
@@ -115,28 +116,43 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
   else run("INSERT INTO reward_session(hash,account,issued,last_seen,expires) VALUES(?,?,?,?,?)",hash(token),account,now,now,absolute);
   return {accountId:account,token,expiresAt:absolute,idleMs:IDLE_MS};
  }
- // Trusted synchronous synthetic source, invoked outside SQLite writer lock.
- // paidEligible is a fixture qualification input, NOT production proof.
- function observe(subject){
+ // Trusted synthetic source, invoked before SQLite transaction entry.
+ // Existing sync fixtures remain sync; async D1 adapters return a Promise.
+ // paidEligible is a fixture input, NOT production purchase proof.
+ function captureEnvelope(value){
+  need(exact(value,["body","signature"])&&typeof value.body==="string"&&typeof value.signature==="string","ENVELOPE");
+  return Object.freeze({body:value.body,signature:value.signature})
+ }
+ function observe(subject,commit){
+  requireOutside();
+  const finish=value=>{
+   need(exact(value,["envelope","paidEligible"])&&value.paidEligible===true,"PAID_ACCESS_UNAVAILABLE");
+   const envelope=captureEnvelope(value.envelope);
+   requireOutside();return commit(envelope)
+  };
   const value=observeAccount(subject);
-  need(exact(value,["envelope","paidEligible"])&&value.paidEligible===true,"PAID_ACCESS_UNAVAILABLE");
-  return value.envelope
+  return value&&typeof value.then==="function"?Promise.resolve(value).then(finish):finish(value)
  }
  function checkCurrent(envelope,now,subject,generation,parent){
   const c=issuer.verifier.verifyCurrent(envelope,now);
   need(c.subject===subject&&c.generation===generation&&c.parentExpiresAt===parent,"AUTHORITY_DRIFT");
   need(!one("SELECT 1 FROM reward_link_event WHERE event_id=? UNION ALL SELECT 1 FROM reward_lifecycle_event WHERE event_id=? LIMIT 1",c.eventId,c.eventId),"EVENT_CONFLICT");
+  if(fixtureEntitlements)need(!one("SELECT 1 FROM reward_final_event WHERE event_id=?",c.eventId),"EVENT_CONFLICT");
   return c
  }
  function completeLink(input){
   need(exact(input,["challenge","browserProof","envelope"])&&valid(input.challenge,CHALLENGE)&&valid(input.browserProof,HASH),"LINK_REQUEST");
-  let authority=null;
   if(joint){
+   requireOutside();
+   input=Object.freeze({...input,envelope:captureEnvelope(input.envelope)});
    const saved=one("SELECT * FROM reward_challenge WHERE hash=?",hash(input.challenge)),now=clock();
    need(saved&&saved.consumed===null&&saved.expires>now&&saved.proof_hash===hash(input.browserProof),"CHALLENGE_UNAVAILABLE");
    const proof=issuer.verifier.verifyLink(input.envelope,{challenge:input.challenge,browserProofHash:saved.proof_hash,expiresAt:saved.expires},now);
-   authority=observe(proof.subject)
+   return observe(proof.subject,authority=>commitLink(input,authority))
   }
+  return commitLink(input,null)
+ }
+ function commitLink(input,authority){
   return tx(true,()=>{
    const now=time(),ch=hash(input.challenge);
    const saved=one("SELECT * FROM reward_challenge WHERE hash=?",ch);
@@ -177,12 +193,15 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
  }
  function authenticated(token,fn){
   need(valid(token,HASH),"SESSION_UNAVAILABLE");
-  let authority=null;
   if(joint){
+   requireOutside();
    const saved=one("SELECT s.*,a.subject,a.admitted_at,a.auth_generation AS current_generation,a.disposition,a.held,a.revoked_at FROM reward_session s JOIN reward_account a ON a.id=s.account WHERE s.hash=?",hash(token)),now=clock();
    need(saved&&saved.admitted_at!==null&&saved.disposition==="active"&&!saved.held&&saved.auth_generation===saved.current_generation&&saved.revoked===null&&saved.issued>saved.revoked_at&&now<saved.expires&&now<saved.parent_expires_at&&now-saved.last_seen<IDLE_MS,"SESSION_UNAVAILABLE");
-   authority=observe(saved.subject)
+   return observe(saved.subject,authority=>commitAuthenticated(token,fn,authority))
   }
+  return commitAuthenticated(token,fn,null)
+ }
+ function commitAuthenticated(token,fn,authority){
   return tx(true,()=>{
    const now=time(),h=hash(token);
    const s=one(joint?"SELECT s.*,a.held,a.revoked_at,a.subject,a.admitted_at,a.auth_generation AS current_generation,a.disposition FROM reward_session s JOIN reward_account a ON a.id=s.account WHERE s.hash=?":"SELECT s.*,a.held,a.revoked_at FROM reward_session s JOIN reward_account a ON a.id=s.account WHERE s.hash=?",h);
@@ -202,10 +221,11 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
  }
  function purchase(token,input){
   need(exact(input,["operationId","rewardId","quantity","catalogVersion"]),"BAD_REQUEST");
+  if(joint)input=Object.freeze({...input});
   return authenticated(token,account=>ledger.purchase({...input,account}));
  }
  function recover(token,operationId){return authenticated(token,account=>ledger.recover(account,operationId))}
- function history(token,page){return authenticated(token,account=>ledger.history(account,page))}
+ function history(token,page){if(joint&&page!==undefined&&page!==null)page=Object.freeze({...page});return authenticated(token,account=>ledger.history(account,page))}
  function wallet(token){return authenticated(token,account=>ledger.wallet(account))}
  // Trusted offline coordinator only; never expose this association to a renderer.
  function shopContext(token){return authenticated(token,account=>({accountId:account,...ledger.shopView(account)}))}
@@ -255,6 +275,7 @@ function attachAccounts({db,tx,issuer,clock,requireThat,exact,ledger,fixtureEnti
   const receipt=tx(true,()=>{
    const now=time(),e=issuer.verifier.verifyLifecycle(envelope,now);
    need(!one("SELECT 1 FROM reward_link_event WHERE event_id=?",e.eventId),"EVENT_CONFLICT");
+   if(fixtureEntitlements)need(!one("SELECT 1 FROM reward_final_event WHERE event_id=?",e.eventId),"EVENT_CONFLICT");
    const seen=one("SELECT * FROM reward_lifecycle_event WHERE event_id=?",e.eventId);
    const receipt=(row,subject)=>({originalEventId:row.event_id,subject,generation:row.generation,disposition:row.disposition,eventDigest:row.event_digest,committedAt:row.committed_at});
    if(seen){need(seen.assertion_digest===e.assertionDigest,"EVENT_CONFLICT");return receipt(seen,e.subject)}

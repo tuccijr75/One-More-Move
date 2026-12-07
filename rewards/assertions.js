@@ -4,7 +4,7 @@
 const {KeyObject,verify,createHash,createPublicKey,sign,randomBytes}=require("node:crypto");
 const ID=/^fixture-[a-z0-9-]{1,80}$/;
 const LIFE_ID=/^fixture-life-[a-f0-9]{32}-[a-f0-9]{32}$/;
-const RESERVED_ID=/^fixture-(?:life|ack)-/;
+const RESERVED_ID=/^fixture-(?:life|ack|staged)-/;
 const SUBJECT=/^fixture-sub-[a-f0-9]{64}$/;
 const HASH=/^[a-f0-9]{64}$/;
 const PURPOSE_LINK="link";
@@ -20,11 +20,15 @@ const exact=(x,keys)=>x!==null&&typeof x==="object"&&!Array.isArray(x)&&Object.k
 const digest=x=>createHash("sha256").update(x,"utf8").digest("hex");
 const deepFreeze=x=>{if(x&&typeof x==="object"){for(const v of Object.values(x))deepFreeze(v);Object.freeze(x)}return x};
 const common=["version","environment","issuer","audience","keyId","purpose","scope","eventId","issuedAt","expiresAt"];
+// Single canonical manifest digest for admission and durable readback.
+function finalManifestDigest(scope,{slot,revision,sequence,sourceDigest,publicationEvent,rowCount,rows}){
+ return digest(JSON.stringify([1,scope,slot,revision,sequence,sourceDigest,publicationEvent,rowCount,rows]))
+}
 function awardReference(scope,slot,subject){
  need(match(scope,ID)&&int(slot,1,5200)&&match(subject,SUBJECT),"AWARD_REFERENCE");
  return "fixture-award-"+digest(JSON.stringify(["weekly-award-v1",scope,slot,subject]));
 }
-function createFixtureVerifier(config,{joint=false,lifecycleWire=false}={}){
+function createFixtureVerifier(config,{joint=false,lifecycleWire=false,finalAdmission=false}={}){
  need(exact(config,["issuer","audience","scope","keyId","publicKey"]),"CONFIG");
  const {issuer,audience,scope,keyId,publicKey}=config;
  need([issuer,audience,scope,keyId].every(x=>match(x,ID))&&publicKey instanceof KeyObject&&publicKey.type==="public"&&publicKey.asymmetricKeyType==="ed25519","CONFIG");
@@ -73,7 +77,7 @@ function createFixtureVerifier(config,{joint=false,lifecycleWire=false}={}){
     refs.add(r.holdRef);
    }
   }
-  const manifestDigest=digest(JSON.stringify([1,scope,a.slot,a.revision,a.sequence,a.sourceDigest,a.publicationEvent,a.rowCount,a.rows]));
+  const manifestDigest=finalManifestDigest(scope,a);
   return deepFreeze({kind:"final",scope,eventId:a.eventId,slot:a.slot,revision:a.revision,sequence:a.sequence,sourceDigest:a.sourceDigest,publicationEvent:a.publicationEvent,rowCount:a.rowCount,eligible:subjects.size,held:a.rowCount-subjects.size,rows:a.rows,manifestDigest,assertionDigest:digest(envelope.body)});
  }
  function verifyLifecycle(envelope,now){
@@ -89,7 +93,15 @@ function createFixtureVerifier(config,{joint=false,lifecycleWire=false}={}){
   need(match(a.subject,SUBJECT)&&int(a.generation,0,Number.MAX_SAFE_INTEGER)&&a.disposition==="active"&&int(a.observedAt,1,a.issuedAt)&&now-a.observedAt<=60000&&int(a.parentExpiresAt,now+1,Math.min(Number.MAX_SAFE_INTEGER,a.observedAt+90*86400000))&&a.expiresAt<=a.parentExpiresAt,"ACCOUNT_CURRENT");
   return deepFreeze({subject:a.subject,generation:a.generation,parentExpiresAt:a.parentExpiresAt,observedAt:a.observedAt,eventId:a.eventId,digest:digest(envelope.body)});
  }
- return Object.freeze(joint?{verifyLink,verifyFinal,verifyLifecycle,verifyCurrent}:{verifyLink,verifyFinal});
+ function verifyFinalCurrent(envelope,now){
+  need(finalAdmission,"ASSERTION_SCOPE");
+  const a=authenticate(envelope,"final_current",now,["slot","revision","sequence","sourceDigest","publicationEvent","manifestDigest","rowCount","observedAt","closed","reconciled","current","published"]);
+  need(int(a.slot,1,5200)&&int(a.revision,1,Number.MAX_SAFE_INTEGER)&&int(a.sequence,0,Number.MAX_SAFE_INTEGER)&&match(a.sourceDigest,HASH)&&a.publicationEvent==="result:"+a.slot+":"+a.revision&&match(a.manifestDigest,HASH)&&int(a.rowCount,0,MAX_ROWS),"FINAL_CURRENT_SHAPE");
+  need(a.closed===true&&a.reconciled===true&&a.current===true&&a.published===true,"SOURCE_NOT_READY");
+  need(int(a.observedAt,1,a.issuedAt)&&now-a.observedAt<=60000,"SOURCE_ATTESTATION_STALE");
+  return deepFreeze(a)
+ }
+ return Object.freeze({...{verifyLink,verifyFinal},...(joint?{verifyLifecycle,verifyCurrent}:{}),...(finalAdmission?{verifyFinalCurrent}:{})});
 }
 // Synchronous fixture-only admission. Not a durable store and not proof of
 // production crash/concurrency behavior; no grant or account side effects.
@@ -115,12 +127,12 @@ function stableFixtureSubject(scope,anchor){
  need(scope==="fixture-omm-joint-v1"&&match(anchor,/^[a-f0-9]{32}$/),"SUBJECT_SCOPE");
  return "fixture-sub-"+digest(JSON.stringify(["omm-rwd-subject-v1","fixture",scope,anchor]));
 }
-function createJointFixtureVerifier(config,{lifecycleWire=false}={}){
+function createJointFixtureVerifier(config,{lifecycleWire=false,finalAdmission=false}={}){
  need(exact(config,["onb","competition"]),"CONFIG");
  const {onb,competition}=config;
- const a=createFixtureVerifier(onb,{joint:true,lifecycleWire}),b=createFixtureVerifier(competition,{lifecycleWire});
+ const a=createFixtureVerifier(onb,{joint:true,lifecycleWire}),b=createFixtureVerifier(competition,{lifecycleWire,finalAdmission});
  need(onb.scope==="fixture-omm-joint-v1"&&competition.scope===onb.scope&&onb.audience===competition.audience&&onb.issuer!==competition.issuer&&onb.keyId!==competition.keyId&&!onb.publicKey.equals(competition.publicKey),"CONFIG");
- return Object.freeze({verifyLink:a.verifyLink,verifyLifecycle:a.verifyLifecycle,verifyCurrent:a.verifyCurrent,verifyFinal:b.verifyFinal});
+ return Object.freeze({verifyLink:a.verifyLink,verifyLifecycle:a.verifyLifecycle,verifyCurrent:a.verifyCurrent,verifyFinal:b.verifyFinal,...(finalAdmission?{verifyFinalCurrent:b.verifyFinalCurrent}:{})});
 }
 // Isolated RWD signer. Private KeyObject stays in the host closure; no
 // generic signing API is exposed by openLedger. Only a committed receipt
@@ -138,6 +150,14 @@ function createFixtureLifecycleSigner(config,onb,competition){
   const body=JSON.stringify({version:1,environment:"fixture",issuer,audience,keyId,purpose:"account_lifecycle_ack",scope,eventId:"fixture-ack-"+randomBytes(16).toString("hex"),issuedAt:now,expiresAt:now+MAX_TTL,...receipt});
   return Object.freeze({body,signature:sign(null,Buffer.from(body,"utf8"),privateKey).toString("hex")})
  }
- return Object.freeze({seal:Object.freeze(seal),acknowledge})
+ // Same independently configured RWD fixture key, distinct receiver and
+ // purpose. This is a candidate final_staged wire, not CH004 concurrence.
+ function staged(receipt,now){
+  need(receipt.status==="STAGED"&&int(now,receipt.created,Number.MAX_SAFE_INTEGER-MAX_TTL),"ACK_TIME");
+  const {slot,revision,sequence,sourceDigest,publicationEvent,manifestDigest,rowCount,eligible,held,created:committedAt}=receipt;
+  const body=JSON.stringify({version:1,environment:"fixture",issuer,audience:competition.issuer,keyId,purpose:"final_staged",scope,eventId:"fixture-staged-"+randomBytes(16).toString("hex"),issuedAt:now,expiresAt:now+MAX_TTL,slot,revision,sequence,sourceDigest,publicationEvent,manifestDigest,rowCount,eligible,held,committedAt});
+  return Object.freeze({body,signature:sign(null,Buffer.from(body,"utf8"),privateKey).toString("hex")})
+ }
+ return Object.freeze({seal:Object.freeze(seal),acknowledge,staged})
 }
-module.exports=Object.freeze({createFixtureVerifier,createFixtureAdmission,createJointFixtureVerifier,createFixtureLifecycleSigner,stableFixtureSubject,awardReference,AssertionError});
+module.exports=Object.freeze({createFixtureVerifier,createFixtureAdmission,createJointFixtureVerifier,createFixtureLifecycleSigner,stableFixtureSubject,awardReference,finalManifestDigest,AssertionError});
